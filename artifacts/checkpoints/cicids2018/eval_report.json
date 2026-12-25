@@ -1,0 +1,111 @@
+{
+  "model_name": "NIDS v1.0 (AFCM-MoE)",
+  "dataset_name": "cicids2018_canonical",
+  "num_samples": 84496,
+  "accuracy": 0.921263,
+  "macro_f1": 0.795753,
+  "weighted_f1": 0.905822,
+  "binary_detection_rate": 0.885776,
+  "binary_false_positive_rate": 0.010397,
+  "binary_f1": 0.933029,
+  "binary_roc_auc": 0.977426,
+  "binary_pr_auc": 0.978618,
+  "inference_latency_ms_per_1k": 13.2762,
+  "throughput_flows_per_sec": 75322.48,
+  "active_classes": [
+    "Benign",
+    "DoS_DDoS",
+    "Exploits",
+    "BruteForce",
+    "WebAttack",
+    "Malware_Bot"
+  ],
+  "per_class": {
+    "Benign": {
+      "precision": 0.9151,
+      "recall": 0.9896,
+      "f1": 0.9509,
+      "support": 46842
+    },
+    "DoS_DDoS": {
+      "precision": 0.9694,
+      "recall": 0.932,
+      "f1": 0.9503,
+      "support": 20433
+    },
+    "Exploits": {
+      "precision": 0.6825,
+      "recall": 0.1608,
+      "f1": 0.2603,
+      "support": 5000
+    },
+    "BruteForce": {
+      "precision": 0.85,
+      "recall": 0.9417,
+      "f1": 0.8935,
+      "support": 8239
+    },
+    "WebAttack": {
+      "precision": 0.9441,
+      "recall": 0.5819,
+      "f1": 0.72,
+      "support": 232
+    },
+    "Malware_Bot": {
+      "precision": 1.0,
+      "recall": 0.9989,
+      "f1": 0.9995,
+      "support": 3750
+    }
+  },
+  "confusion_matrix": [
+    [
+      46355,
+      105,
+      374,
+      2,
+      6,
+      0
+    ],
+    [
+      22,
+      19044,
+      0,
+      1366,
+      1,
+      0
+    ],
+    [
+      4189,
+      5,
+      804,
+      1,
+      1,
+      0
+    ],
+    [
+      1,
+      479,
+      0,
+      7759,
+      0,
+      0
+    ],
+    [
+      85,
+      12,
+      0,
+      0,
+      135,
+      0
+    ],
+    [
+      4,
+      0,
+      0,
+      0,
+      0,
+      3746
+    ]
+  ]
+}

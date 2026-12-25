@@ -1,0 +1,700 @@
+{
+  "version": "1.0.0",
+  "device": "auto",
+  "experiments": {
+    "unsw_nb15": {
+      "train_samples": 175341,
+      "test_samples": 82332,
+      "raw_label_counts": {
+        "Normal": 56000,
+        "Generic": 40000,
+        "Exploits": 33393,
+        "Fuzzers": 18184,
+        "DoS": 12264,
+        "Reconnaissance": 10491,
+        "Analysis": 2000,
+        "Backdoor": 1746,
+        "Shellcode": 1133,
+        "Worms": 130
+      },
+      "afcm_metrics": {
+        "beta": 0.06138260930783869,
+        "iterations": 39,
+        "partition_coefficient": 0.4827245294411682,
+        "xie_beni_index": 0.6544414818270812
+      },
+      "afcm_moe_v1": {
+        "model_name": "NIDS v1.0 (AFCM-MoE)",
+        "dataset_name": "unsw_nb15_canonical",
+        "num_samples": 82332,
+        "accuracy": 0.771498,
+        "macro_f1": 0.495252,
+        "weighted_f1": 0.775427,
+        "binary_detection_rate": 0.963205,
+        "binary_false_positive_rate": 0.225649,
+        "binary_f1": 0.897098,
+        "binary_roc_auc": 0.976672,
+        "binary_pr_auc": 0.983367,
+        "inference_latency_ms_per_1k": 6.4163,
+        "throughput_flows_per_sec": 155852.03,
+        "active_classes": [
+          "Benign",
+          "DoS_DDoS",
+          "Reconnaissance",
+          "Exploits",
+          "Fuzzers",
+          "Malware_Bot",
+          "Generic",
+          "Analysis_Other"
+        ],
+        "per_class": {
+          "Benign": {
+            "precision": 0.945,
+            "recall": 0.7744,
+            "f1": 0.8512,
+            "support": 37000
+          },
+          "DoS_DDoS": {
+            "precision": 0.4176,
+            "recall": 0.08,
+            "f1": 0.1342,
+            "support": 4089
+          },
+          "Reconnaissance": {
+            "precision": 0.8937,
+            "recall": 0.8152,
+            "f1": 0.8527,
+            "support": 3496
+          },
+          "Exploits": {
+            "precision": 0.5597,
+            "recall": 0.8858,
+            "f1": 0.686,
+            "support": 11510
+          },
+          "Fuzzers": {
+            "precision": 0.3072,
+            "recall": 0.5393,
+            "f1": 0.3914,
+            "support": 6062
+          },
+          "Malware_Bot": {
+            "precision": 0.0718,
+            "recall": 0.0606,
+            "f1": 0.0657,
+            "support": 627
+          },
+          "Generic": {
+            "precision": 0.9984,
+            "recall": 0.9638,
+            "f1": 0.9808,
+            "support": 18871
+          },
+          "Analysis_Other": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 677
+          }
+        },
+        "confusion_matrix": [
+          [
+            28651,
+            29,
+            64,
+            1163,
+            6663,
+            1,
+            8,
+            421
+          ],
+          [
+            65,
+            327,
+            30,
+            3356,
+            95,
+            210,
+            5,
+            1
+          ],
+          [
+            14,
+            5,
+            2850,
+            536,
+            60,
+            27,
+            4,
+            0
+          ],
+          [
+            244,
+            210,
+            214,
+            10196,
+            418,
+            203,
+            11,
+            14
+          ],
+          [
+            1321,
+            83,
+            24,
+            1331,
+            3269,
+            34,
+            0,
+            0
+          ],
+          [
+            5,
+            38,
+            0,
+            535,
+            11,
+            38,
+            0,
+            0
+          ],
+          [
+            18,
+            55,
+            7,
+            463,
+            126,
+            14,
+            18188,
+            0
+          ],
+          [
+            1,
+            36,
+            0,
+            637,
+            0,
+            2,
+            1,
+            0
+          ]
+        ]
+      },
+      "train_wall_sec": 287.97,
+      "onnx_max_diff": 2.384185791015625e-07,
+      "onnx_cpu_bench": {
+        "samples": 82332,
+        "elapsed_sec": 1.5475,
+        "throughput_flows_per_sec": 53203.64,
+        "latency_us_per_flow": 18.8
+      }
+    },
+    "cicddos2019": {
+      "train_samples": 202371,
+      "test_samples": 161449,
+      "raw_label_counts": {
+        "01-12:BENIGN": 25932,
+        "01-12:UDP-lag": 16000,
+        "01-12:WebDDoS": 439,
+        "01-12:Syn": 16000,
+        "01-12:DrDoS_NTP": 16000,
+        "01-12:DrDoS_LDAP": 16000,
+        "01-12:DrDoS_SSDP": 16000,
+        "01-12:DrDoS_UDP": 16000,
+        "01-12:DrDoS_NetBIOS": 16000,
+        "01-12:DrDoS_MSSQL": 16000,
+        "01-12:DrDoS_DNS": 16000,
+        "01-12:DrDoS_SNMP": 16000,
+        "01-12:TFTP": 16000,
+        "03-11:BENIGN": 33863,
+        "03-11:Portmap": 11428,
+        "03-11:Syn": 22857,
+        "03-11:UDP": 22857,
+        "03-11:UDPLag": 1873,
+        "03-11:NetBIOS": 22857,
+        "03-11:LDAP": 22857,
+        "03-11:MSSQL": 22857
+      },
+      "afcm_metrics": {
+        "beta": 0.02858072197886298,
+        "iterations": 150,
+        "partition_coefficient": 0.45969776136415696,
+        "xie_beni_index": 0.17634274925967372
+      },
+      "afcm_moe_v1": {
+        "model_name": "NIDS v1.0 (AFCM-MoE)",
+        "dataset_name": "cicddos2019_canonical",
+        "num_samples": 161449,
+        "accuracy": 0.994339,
+        "macro_f1": 0.99138,
+        "weighted_f1": 0.994312,
+        "binary_detection_rate": 0.999796,
+        "binary_false_positive_rate": 0.026223,
+        "binary_f1": 0.99643,
+        "binary_roc_auc": 0.999946,
+        "binary_pr_auc": 0.999982,
+        "inference_latency_ms_per_1k": 6.6289,
+        "throughput_flows_per_sec": 150853.62,
+        "active_classes": [
+          "Benign",
+          "DoS_DDoS"
+        ],
+        "per_class": {
+          "Benign": {
+            "precision": 0.9992,
+            "recall": 0.9738,
+            "f1": 0.9863,
+            "support": 33863
+          },
+          "DoS_DDoS": {
+            "precision": 0.9931,
+            "recall": 0.9998,
+            "f1": 0.9964,
+            "support": 127586
+          }
+        },
+        "confusion_matrix": [
+          [
+            32975,
+            888
+          ],
+          [
+            26,
+            127560
+          ]
+        ]
+      },
+      "train_wall_sec": 444.01,
+      "onnx_max_diff": 2.384185791015625e-07,
+      "onnx_cpu_bench": {
+        "samples": 161449,
+        "elapsed_sec": 2.9295,
+        "throughput_flows_per_sec": 55111.07,
+        "latency_us_per_flow": 18.15
+      }
+    },
+    "cicids2018": {
+      "train_samples": 253488,
+      "test_samples": 84496,
+      "raw_label_counts": {
+        "Benign": 187368,
+        "Infilteration": 20000,
+        "DDOS attack-HOIC": 20000,
+        "DDOS attack-LOIC-UDP": 1730,
+        "DoS attacks-Hulk": 20000,
+        "DoS attacks-SlowHTTPTest": 10000,
+        "Bot": 15000,
+        "FTP-BruteForce": 17958,
+        "SSH-Bruteforce": 15000,
+        "DoS attacks-GoldenEye": 5000,
+        "DoS attacks-Slowloris": 5000,
+        "Brute Force -Web": 611,
+        "Brute Force -XSS": 230,
+        "SQL Injection": 87,
+        "DDoS attacks-LOIC-HTTP": 20000
+      },
+      "afcm_metrics": {
+        "beta": 0.029201496997003768,
+        "iterations": 44,
+        "partition_coefficient": 0.42595229642998067,
+        "xie_beni_index": 0.18526099283175812
+      },
+      "afcm_moe_v1": {
+        "model_name": "NIDS v1.0 (AFCM-MoE)",
+        "dataset_name": "cicids2018_canonical",
+        "num_samples": 84496,
+        "accuracy": 0.921263,
+        "macro_f1": 0.795753,
+        "weighted_f1": 0.905822,
+        "binary_detection_rate": 0.885776,
+        "binary_false_positive_rate": 0.010397,
+        "binary_f1": 0.933029,
+        "binary_roc_auc": 0.977426,
+        "binary_pr_auc": 0.978618,
+        "inference_latency_ms_per_1k": 13.2762,
+        "throughput_flows_per_sec": 75322.48,
+        "active_classes": [
+          "Benign",
+          "DoS_DDoS",
+          "Exploits",
+          "BruteForce",
+          "WebAttack",
+          "Malware_Bot"
+        ],
+        "per_class": {
+          "Benign": {
+            "precision": 0.9151,
+            "recall": 0.9896,
+            "f1": 0.9509,
+            "support": 46842
+          },
+          "DoS_DDoS": {
+            "precision": 0.9694,
+            "recall": 0.932,
+            "f1": 0.9503,
+            "support": 20433
+          },
+          "Exploits": {
+            "precision": 0.6825,
+            "recall": 0.1608,
+            "f1": 0.2603,
+            "support": 5000
+          },
+          "BruteForce": {
+            "precision": 0.85,
+            "recall": 0.9417,
+            "f1": 0.8935,
+            "support": 8239
+          },
+          "WebAttack": {
+            "precision": 0.9441,
+            "recall": 0.5819,
+            "f1": 0.72,
+            "support": 232
+          },
+          "Malware_Bot": {
+            "precision": 1.0,
+            "recall": 0.9989,
+            "f1": 0.9995,
+            "support": 3750
+          }
+        },
+        "confusion_matrix": [
+          [
+            46355,
+            105,
+            374,
+            2,
+            6,
+            0
+          ],
+          [
+            22,
+            19044,
+            0,
+            1366,
+            1,
+            0
+          ],
+          [
+            4189,
+            5,
+            804,
+            1,
+            1,
+            0
+          ],
+          [
+            1,
+            479,
+            0,
+            7759,
+            0,
+            0
+          ],
+          [
+            85,
+            12,
+            0,
+            0,
+            135,
+            0
+          ],
+          [
+            4,
+            0,
+            0,
+            0,
+            0,
+            3746
+          ]
+        ]
+      },
+      "train_wall_sec": 794.7,
+      "onnx_max_diff": 1.1920928955078125e-07,
+      "onnx_cpu_bench": {
+        "samples": 84496,
+        "elapsed_sec": 11.085,
+        "throughput_flows_per_sec": 7622.58,
+        "latency_us_per_flow": 131.19
+      }
+    },
+    "combined_3datasets": {
+      "train_samples": 631200,
+      "test_samples": 328277,
+      "raw_label_counts": {
+        "unsw_nb15_canonical:Normal": 56000,
+        "unsw_nb15_canonical:Generic": 40000,
+        "unsw_nb15_canonical:Exploits": 33393,
+        "unsw_nb15_canonical:Fuzzers": 18184,
+        "unsw_nb15_canonical:DoS": 12264,
+        "unsw_nb15_canonical:Reconnaissance": 10491,
+        "unsw_nb15_canonical:Analysis": 2000,
+        "unsw_nb15_canonical:Backdoor": 1746,
+        "unsw_nb15_canonical:Shellcode": 1133,
+        "unsw_nb15_canonical:Worms": 130,
+        "cicddos2019_canonical:01-12:BENIGN": 25932,
+        "cicddos2019_canonical:01-12:UDP-lag": 16000,
+        "cicddos2019_canonical:01-12:WebDDoS": 439,
+        "cicddos2019_canonical:01-12:Syn": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_NTP": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_LDAP": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_SSDP": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_UDP": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_NetBIOS": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_MSSQL": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_DNS": 16000,
+        "cicddos2019_canonical:01-12:DrDoS_SNMP": 16000,
+        "cicddos2019_canonical:01-12:TFTP": 16000,
+        "cicddos2019_canonical:03-11:BENIGN": 33863,
+        "cicddos2019_canonical:03-11:Portmap": 11428,
+        "cicddos2019_canonical:03-11:Syn": 22857,
+        "cicddos2019_canonical:03-11:UDP": 22857,
+        "cicddos2019_canonical:03-11:UDPLag": 1873,
+        "cicddos2019_canonical:03-11:NetBIOS": 22857,
+        "cicddos2019_canonical:03-11:LDAP": 22857,
+        "cicddos2019_canonical:03-11:MSSQL": 22857,
+        "cicids2018_canonical:Benign": 187368,
+        "cicids2018_canonical:Infilteration": 20000,
+        "cicids2018_canonical:DDOS attack-HOIC": 20000,
+        "cicids2018_canonical:DDOS attack-LOIC-UDP": 1730,
+        "cicids2018_canonical:DoS attacks-Hulk": 20000,
+        "cicids2018_canonical:DoS attacks-SlowHTTPTest": 10000,
+        "cicids2018_canonical:Bot": 15000,
+        "cicids2018_canonical:FTP-BruteForce": 17958,
+        "cicids2018_canonical:SSH-Bruteforce": 15000,
+        "cicids2018_canonical:DoS attacks-GoldenEye": 5000,
+        "cicids2018_canonical:DoS attacks-Slowloris": 5000,
+        "cicids2018_canonical:Brute Force -Web": 611,
+        "cicids2018_canonical:Brute Force -XSS": 230,
+        "cicids2018_canonical:SQL Injection": 87,
+        "cicids2018_canonical:DDoS attacks-LOIC-HTTP": 20000
+      },
+      "afcm_metrics": {
+        "beta": 0.021023778128805414,
+        "iterations": 30,
+        "partition_coefficient": 0.39805116022988396,
+        "xie_beni_index": 0.43386141580441456
+      },
+      "afcm_moe_v1": {
+        "model_name": "NIDS v1.0 (AFCM-MoE)",
+        "dataset_name": "unsw_nb15_canonical+cicddos2019_canonical+cicids2018_canonical",
+        "num_samples": 328277,
+        "accuracy": 0.882892,
+        "macro_f1": 0.719178,
+        "weighted_f1": 0.889163,
+        "binary_detection_rate": 0.918593,
+        "binary_false_positive_rate": 0.09105,
+        "binary_f1": 0.932824,
+        "binary_roc_auc": 0.975381,
+        "binary_pr_auc": 0.987619,
+        "inference_latency_ms_per_1k": 16.7109,
+        "throughput_flows_per_sec": 59841.09,
+        "active_classes": [
+          "Benign",
+          "DoS_DDoS",
+          "Reconnaissance",
+          "Exploits",
+          "Fuzzers",
+          "BruteForce",
+          "WebAttack",
+          "Malware_Bot",
+          "Generic",
+          "Analysis_Other"
+        ],
+        "per_class": {
+          "Benign": {
+            "precision": 0.8619,
+            "recall": 0.909,
+            "f1": 0.8848,
+            "support": 117705
+          },
+          "DoS_DDoS": {
+            "precision": 0.9808,
+            "recall": 0.8927,
+            "f1": 0.9347,
+            "support": 152108
+          },
+          "Reconnaissance": {
+            "precision": 0.9071,
+            "recall": 0.8069,
+            "f1": 0.8541,
+            "support": 3496
+          },
+          "Exploits": {
+            "precision": 0.575,
+            "recall": 0.6605,
+            "f1": 0.6148,
+            "support": 16510
+          },
+          "Fuzzers": {
+            "precision": 0.3051,
+            "recall": 0.5648,
+            "f1": 0.3962,
+            "support": 6062
+          },
+          "BruteForce": {
+            "precision": 0.8495,
+            "recall": 0.936,
+            "f1": 0.8907,
+            "support": 8239
+          },
+          "WebAttack": {
+            "precision": 0.9568,
+            "recall": 0.5733,
+            "f1": 0.717,
+            "support": 232
+          },
+          "Malware_Bot": {
+            "precision": 0.9619,
+            "recall": 0.865,
+            "f1": 0.9109,
+            "support": 4377
+          },
+          "Generic": {
+            "precision": 0.9972,
+            "recall": 0.9683,
+            "f1": 0.9825,
+            "support": 18871
+          },
+          "Analysis_Other": {
+            "precision": 0.0054,
+            "recall": 0.0074,
+            "f1": 0.0062,
+            "support": 677
+          }
+        },
+        "confusion_matrix": [
+          [
+            106988,
+            1461,
+            57,
+            1534,
+            7148,
+            2,
+            4,
+            1,
+            6,
+            504
+          ],
+          [
+            11346,
+            135787,
+            32,
+            3241,
+            94,
+            1363,
+            1,
+            50,
+            13,
+            181
+          ],
+          [
+            40,
+            5,
+            2821,
+            551,
+            41,
+            0,
+            0,
+            11,
+            5,
+            22
+          ],
+          [
+            4482,
+            286,
+            175,
+            10905,
+            391,
+            1,
+            1,
+            65,
+            24,
+            180
+          ],
+          [
+            1162,
+            166,
+            20,
+            1245,
+            3424,
+            0,
+            0,
+            11,
+            4,
+            30
+          ],
+          [
+            1,
+            526,
+            0,
+            0,
+            0,
+            7712,
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            86,
+            13,
+            0,
+            0,
+            0,
+            0,
+            133,
+            0,
+            0,
+            0
+          ],
+          [
+            8,
+            73,
+            0,
+            495,
+            11,
+            0,
+            0,
+            3786,
+            0,
+            4
+          ],
+          [
+            14,
+            56,
+            5,
+            398,
+            114,
+            0,
+            0,
+            12,
+            18272,
+            0
+          ],
+          [
+            3,
+            72,
+            0,
+            597,
+            0,
+            0,
+            0,
+            0,
+            0,
+            5
+          ]
+        ]
+      },
+      "train_wall_sec": 2410.94,
+      "onnx_max_diff": 3.5762786865234375e-07,
+      "onnx_cpu_bench": {
+        "samples": 328277,
+        "elapsed_sec": 43.6765,
+        "throughput_flows_per_sec": 7516.11,
+        "latency_us_per_flow": 133.05
+      }
+    }
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs-x64-release",
+      "displayName": "Visual Studio x64 Release (MSVC + OpenMP)",
+      "description": "Use Visual Studio 17/18 MSVC compiler for x64 Release build",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/vs-x64-release",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "NIDS_BUILD_TESTS": "ON",
+        "NIDS_ENABLE_OPENMP": "ON"
+      }
+    },
+    {
+      "name": "vs-x64-debug",
+      "displayName": "Visual Studio x64 Debug",
+      "description": "Debug build with symbols and unit tests",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/vs-x64-debug",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NIDS_BUILD_TESTS": "ON",
+        "NIDS_ENABLE_OPENMP": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs-x64-release",
+      "configurePreset": "vs-x64-release"
+    },
+    {
+      "name": "vs-x64-debug",
+      "configurePreset": "vs-x64-debug"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vs-x64-release",
+      "configurePreset": "vs-x64-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

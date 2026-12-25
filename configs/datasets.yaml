@@ -1,0 +1,38 @@
+# =============================================================================
+# 多数据集统一配置 (UNSW-NB15 / CIC-DDoS2019 / CIC-IDS-2018 / CIC-IDS2017)
+# =============================================================================
+
+taxonomy:
+  # 统一 10 大现代网络威胁分类体系（兼容跨数据集联合训练与实时 Zeek 部署）
+  classes:
+    - Benign           # 0: 正常业务流量
+    - DoS_DDoS         # 1: 拒绝服务与分布式反射放大 DDoS（SYN/UDP/DNS/NTP/LDAP/SSDP/HOIC/LOIC/Hulk 等）
+    - Reconnaissance   # 2: 网络侦察与端口扫描（Reconnaissance/Portmap/PortScan）
+    - Exploits         # 3: 漏洞利用、Shellcode 与内网渗透（Exploits/Shellcode/Infiltration）
+    - Fuzzers          # 4: 模糊测试与协议畸形注入
+    - BruteForce       # 5: 暴力破解（SSH/FTP-BruteForce/Patator）
+    - WebAttack        # 6: Web 应用攻击（Brute Force-Web/XSS/SQL Injection/WebDDoS）
+    - Malware_Bot      # 7: 僵尸网络、后门与蠕虫（Bot/Backdoor/Worms）
+    - Generic          # 8: 通用加密/协议攻击（UNSW-NB15 Generic）
+    - Analysis_Other   # 9: 流量分析与其他异常
+
+datasets:
+  unsw_nb15:
+    description: "UNSW-NB15 现代综合入侵检测数据集（原生由 Argus + Bro/Zeek 提取 42 维特征，9 类攻击）"
+    local_dir: "data/raw/unsw_nb15"
+    processed_cache: "data/processed/unsw_nb15_canonical.npz"
+
+  cicddos2019:
+    description: "CIC-DDoS2019 现代高并发反射/放大 DDoS 数据集（01-12 训练日 / 03-11 测试日跨天切分）"
+    local_dir: "data/raw/cicddos2019"
+    processed_cache: "data/processed/cicddos2019_canonical.npz"
+
+  cicids2018:
+    description: "CSE-CIC-IDS2018 企业级多场景入侵检测数据集（DoS/DDoS/BruteForce/WebAttack/Infiltration/Bot）"
+    local_dir: "data/raw/cicids2018"
+    processed_cache: "data/processed/cicids2018_canonical.npz"
+
+  cicids2017:
+    description: "CIC-IDS2017 兼容适配器（支持可选扩展）"
+    local_dir: "data/raw/cicids2017"
+    processed_cache: "data/processed/cicids2017_canonical.npz"

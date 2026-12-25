@@ -1,0 +1,39 @@
+# =============================================================================
+# Modern NIDS 2.0 一键生产编排 (Zeek 实时探针 + AFCM-MoE 检测引擎与 Web 看板)
+# 启动方式: docker compose up -d
+# =============================================================================
+
+services:
+  zeek-sensor:
+    image: zeek/zeek:7.0
+    container_name: nids-zeek-sensor
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    volumes:
+      - ./zeek/scripts:/opt/nids/zeek/scripts:ro
+      - ./logs/zeek:/logs/zeek
+    working_dir: /logs/zeek
+    command: >
+      zeek -C -i ${NIDS_CAPTURE_IFACE:-eth0}
+      /opt/nids/zeek/scripts/local-nids.zeek
+    restart: unless-stopped
+
+  nids-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: nids-afcm-moe-engine
+    ports:
+      - "8088:8088"
+    volumes:
+      - ./logs:/app/logs
+      - ./artifacts:/app/artifacts
+      - ./configs:/app/configs:ro
+    environment:
+      - NIDS_LOG_DIR=/app/logs/zeek
+      - NIDS_MODEL_DIR=/app/artifacts/checkpoints/latest
+    depends_on:
+      - zeek-sensor
+    restart: unless-stopped

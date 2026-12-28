@@ -80,6 +80,72 @@ def _wilson_ci(successes: int, total: int, z: float = 1.959964) -> tuple[float, 
     return (max(0.0, center - half), min(1.0, center + half))
 
 
+def audit_conformal_path(
+    conformal_guard: SplitConformalGuardrail,
+    pred_obj: Any,
+    y_te: np.ndarray,
+    class_names: list[str] | tuple[str, ...],
+    *,
+    calibration_samples: int,
+) -> dict[str, Any]:
+    """在留出测试集上统一审计 Split Conformal 覆盖率、拒识率与早退攻击分流指标。
+
+    明确拆分三项早退攻击指标，避免将“被 Stage-0 路由”与“最终漏检”混为一谈：
+      - `attack_early_routed_rate`：攻击流被 Stage-0 路由为早退的比例；
+      - `attack_early_routed_rescued_by_guard_rate`：被早退路由但仍被 OOD 或 Conformal 护栏挽救拦截的比例；
+      - `attack_final_missed_via_early_exit_rate`：被早退路由、最终预测仍为 Benign(0) 且未被 OOD/Conformal 拦截的真实漏检比例。
+    """
+    dec = conformal_guard.evaluate(pred_obj.probs, ood_scores=pred_obj.ood_score)
+    cov = sum(1 for i in range(len(y_te)) if int(y_te[i]) in dec.prediction_sets[i])
+    c_rate = cov / max(len(y_te), 1)
+    c_lo, c_hi = _wilson_ci(cov, len(y_te))
+    per_cls: dict[str, float] = {}
+    for cls_id in sorted(int(c) for c in np.unique(y_te)):
+        mask_c = y_te == cls_id
+        cname = class_names[cls_id] if cls_id < len(class_names) else f"class_{cls_id}"
+        per_cls[cname] = round(float(np.mean(dec.is_abstained[mask_c])), 6)
+
+    attack_mask = y_te != 0
+    if np.any(attack_mask):
+        early_routed_att = pred_obj.stage0_exited & attack_mask
+        guard_hit = pred_obj.is_ood_suspect | dec.is_abstained
+        attack_early_routed_rate = float(np.mean(pred_obj.stage0_exited[attack_mask]))
+        attack_early_routed_rescued_by_guard_rate = float(
+            np.mean((early_routed_att & guard_hit)[attack_mask])
+        )
+        attack_final_missed_via_early_exit_rate = float(
+            np.mean((early_routed_att & (pred_obj.preds == 0) & (~guard_hit))[attack_mask])
+        )
+    else:
+        attack_early_routed_rate = 0.0
+        attack_early_routed_rescued_by_guard_rate = 0.0
+        attack_final_missed_via_early_exit_rate = 0.0
+
+    return {
+        "mode": conformal_guard.mode,
+        "alpha": conformal_guard.alpha,
+        "target_coverage": round(1.0 - conformal_guard.alpha, 4),
+        "calibration_samples": int(calibration_samples),
+        "test_samples": int(len(y_te)),
+        "empirical_coverage": round(c_rate, 6),
+        "coverage_wilson_95ci": [round(c_lo, 6), round(c_hi, 6)],
+        "avg_prediction_set_size": round(float(np.mean(dec.set_sizes)), 4),
+        "empty_set_abstain_rate": round(float(np.mean(dec.empty_set_abstained)), 6),
+        "geo_ood_abstain_rate": round(float(np.mean(dec.geo_ood_abstained)), 6),
+        "overall_abstain_rate": round(float(np.mean(dec.is_abstained)), 6),
+        "ood_suspect_rate": round(float(np.mean(pred_obj.is_ood_suspect)), 6),
+        "early_exit_rate": round(float(pred_obj.early_exit_rate), 6),
+        "attack_early_routed_rate": round(attack_early_routed_rate, 6),
+        "attack_early_routed_rescued_by_guard_rate": round(
+            attack_early_routed_rescued_by_guard_rate, 6
+        ),
+        "attack_final_missed_via_early_exit_rate": round(
+            attack_final_missed_via_early_exit_rate, 6
+        ),
+        "per_class_abstain_rate": per_cls,
+    }
+
+
 class DeepDfcCascadeTrainer:
     """重构版方案 B（Deep-DFC Hybrid Cascade）多阶段 GPU 训练器。"""
 
@@ -549,45 +615,21 @@ class DeepDfcCascadeTrainer:
                 "pr_auc": brep.binary_pr_auc,
             }
 
-        # 在严格留出测试集上分别审计 Full 路径与默认 Early-Exit 路径的 Split Conformal 覆盖率、拒识率与早退漏放率
-        def _audit_conformal_path(pred_obj: Any) -> dict[str, Any]:
-            dec = conformal_guard.evaluate(pred_obj.probs, ood_scores=pred_obj.ood_score)
-            cov = sum(1 for i in range(len(y_te)) if int(y_te[i]) in dec.prediction_sets[i])
-            c_rate = cov / max(len(y_te), 1)
-            c_lo, c_hi = _wilson_ci(cov, len(y_te))
-            per_cls: dict[str, float] = {}
-            for cls_id in sorted(int(c) for c in np.unique(y_te)):
-                mask_c = y_te == cls_id
-                cname = (
-                    bundle.class_names[cls_id]
-                    if cls_id < len(bundle.class_names)
-                    else f"class_{cls_id}"
-                )
-                per_cls[cname] = round(float(np.mean(dec.is_abstained[mask_c])), 6)
-            attack_mask = y_te != 0
-            escaped_via_s0 = (
-                float(np.mean(pred_obj.stage0_exited[attack_mask])) if np.any(attack_mask) else 0.0
-            )
-            return {
-                "mode": conformal_guard.mode,
-                "alpha": v2.conformal_alpha,
-                "target_coverage": round(1.0 - v2.conformal_alpha, 4),
-                "calibration_samples": int(len(y_cal)),
-                "test_samples": int(len(y_te)),
-                "empirical_coverage": round(c_rate, 6),
-                "coverage_wilson_95ci": [round(c_lo, 6), round(c_hi, 6)],
-                "avg_prediction_set_size": round(float(np.mean(dec.set_sizes)), 4),
-                "empty_set_abstain_rate": round(float(np.mean(dec.empty_set_abstained)), 6),
-                "geo_ood_abstain_rate": round(float(np.mean(dec.geo_ood_abstained)), 6),
-                "overall_abstain_rate": round(float(np.mean(dec.is_abstained)), 6),
-                "ood_suspect_rate": round(float(np.mean(pred_obj.is_ood_suspect)), 6),
-                "early_exit_rate": round(float(pred_obj.early_exit_rate), 6),
-                "attack_escaped_via_early_exit_rate": round(escaped_via_s0, 6),
-                "per_class_abstain_rate": per_cls,
-            }
-
-        conformal_test_audit = _audit_conformal_path(full_pred)
-        conformal_test_audit["early_exit_path"] = _audit_conformal_path(fast_pred)
+        # 在严格留出测试集上分别审计 Full 路径与默认 Early-Exit 路径的 Split Conformal 覆盖率、拒识率与早退攻击分流指标
+        conformal_test_audit = audit_conformal_path(
+            conformal_guard,
+            full_pred,
+            y_te,
+            bundle.class_names,
+            calibration_samples=int(len(y_cal)),
+        )
+        conformal_test_audit["early_exit_path"] = audit_conformal_path(
+            conformal_guard,
+            fast_pred,
+            y_te,
+            bundle.class_names,
+            calibration_samples=int(len(y_cal)),
+        )
         cov_rate = float(conformal_test_audit["empirical_coverage"])
         cov_lo, cov_hi = conformal_test_audit["coverage_wilson_95ci"]
 

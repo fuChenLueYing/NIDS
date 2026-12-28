@@ -1,8 +1,8 @@
-# Zeek 与 Docker 部署及接入指南（`v2.0.2`）
+# Zeek 与 Docker 部署及接入指南（`v2.0.3`）
 
 本文档说明如何在 Linux、WSL2 或 Docker 中运行 Zeek 6/7/8 采集脚本，并将 JSONL 日志安全接入 NIDS 检测服务。
 
-> **重要前提（干净克隆说明）**：Git 仓库不包含模型二进制权重文件（`.pt` / `.onnx` / `.cbm` / LightGBM `.txt`）。部署前请先准备检查点目录（演示可运行 `nids train --dataset synthetic --save-dir artifacts/checkpoints/demo`）。若权重缺失，`nids serve` 不会崩溃，而是以 `model_not_loaded` 状态启动并在检测接口返回 HTTP `503`。
+> **重要前提（干净克隆与检查点文件说明）**：Git 仓库不包含模型二进制权重文件（`.pt` / `.onnx` / `.cbm` / LightGBM `.txt`）。部署前请先准备检查点目录（演示可运行 `nids train --dataset synthetic --save-dir artifacts/checkpoints/demo`）。若权重缺失，`nids serve` 不会崩溃，而是以 `model_not_loaded` 状态启动并在检测接口返回 HTTP `503`。新版导出生成内嵌权重的单文件 `deep_dfc.onnx`（无 `.onnx.data` sidecar）；若仅部署 `deep_dfc.onnx` 而不包含 `deep_dfc.pt`，在线推理正常工作，但在线 EMA 微调不可启用（`/api/ema/toggle` 返回 HTTP `400`）。
 
 ---
 
@@ -31,7 +31,7 @@ docker compose up -d --build
 
 编排说明（[docker-compose.yml](../docker-compose.yml)）：
 - `zeek-sensor` 运行 `zeek/zeek:7.0`，将日志输出至 `./logs/zeek/nids_features.log`；
-- `nids-engine` 使用 [Dockerfile](../Dockerfile) 构建并安装 `/usr/local/bin/nids-core`，后台通过 `NIDS_ZEEK_LOG` 增量监听 Zeek 日志（若服务先于日志文件启动，文件创建后会从字节偏移 `0` 读取，不丢失首批记录；遇到异常会自动退避重启，状态见 `/api/health` 的 `zeek_watcher`）。
+- `nids-engine` 使用 [Dockerfile](../Dockerfile) 构建并安装 `/usr/local/bin/nids-core`，后台通过 `NIDS_ZEEK_LOG` 增量监听 Zeek 日志（若服务先于日志文件启动，文件创建后会从字节偏移 `0` 读取，不丢失首批记录；按行推进字节游标并隔离单条记录检测异常，避免重启跳行，异常计数 `record_errors` 与状态见 `/api/health` 的 `zeek_watcher`）。
 
 ---
 
@@ -105,13 +105,13 @@ nids serve \
 | 路径 | 方法 | 说明 |
 |---|---|---|
 | `/` | `GET` | Web 监控看板（支持 `sessionStorage` 鉴权、HTML 转义与 CSP 安全头） |
-| `/api/health` | `GET` | 返回服务状态、引擎版本、当前推理后端（含 EMA 动态 PyTorch 切换状态）、`explainer` 降级观测与 `zeek_watcher` 监听状态 |
+| `/api/health` | `GET` | 返回服务状态、引擎版本、当前推理后端、`has_pytorch_weights`、`explainer` 降级观测与 `zeek_watcher` 监听状态（含 `record_errors`） |
 | `/api/metrics` | `GET` | 返回累计流量、告警计数、早退率与类别分布 |
 | `/api/alerts` | `GET` | 返回最近告警列表（默认 100 条，上限 500 条） |
 | `/api/detect/zeek` | `POST` | 批量提交 Zeek JSON 记录并返回检测结果与告警解释 |
 | `/api/replay/demo` | `POST` | 生成并检测一批合成 Zeek 记录用于演示 |
 | `/api/drift` | `GET` | 返回 PSI 与双路 ADWIN 风格（拒识率 + 原型偏离）漂移状态及最近 EMA 更新统计 |
-| `/api/ema/toggle` | `POST` | 动态开关在线 EMA 原型微调（默认关闭；开启后深度分支切至动态 PyTorch 推理） |
+| `/api/ema/toggle` | `POST` | 动态开关在线 EMA 原型微调（默认关闭；需检查点包含 `deep_dfc.pt`，否则返回 HTTP `400`；开启后深度分支切至动态 PyTorch 推理） |
 | `/api/ema/reset` | `POST` | 将在线微调后的正常原型恢复为训练初始锚点并恢复 ONNX 后端 |
 | `/api/reset` | `POST` | 重置内存统计计数与漂移运行窗口 |
 | `/ws/alerts` | `WS` | 推送最新检测指标、漂移状态与告警事件 |

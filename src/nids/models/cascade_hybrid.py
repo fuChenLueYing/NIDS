@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,9 @@ from nids.models.deep_dfc_net import (
     OnnxDeepDfcSession,
 )
 from nids.models.gbdt_branch import GbdtEnsembleBranch, Stage0FastGate
+from nids.models.onnx_export import is_valid_onnx_artifact
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_log_probs(probs: np.ndarray, eps: float = 1e-6) -> np.ndarray:
@@ -250,6 +254,11 @@ class DeepDfcHybridCascade:
             self.neural_branch.to(self.device).eval()
 
     @property
+    def has_pytorch_weights(self) -> bool:
+        """是否已加载可在线微调的 PyTorch 深度权重 (`deep_dfc.pt`)。"""
+        return self.neural_branch is not None
+
+    @property
     def has_live_ema_updates(self) -> bool:
         """检查 PyTorch 正常原型是否已被在线 EMA 更新（若已更新，静态 ONNX 图中的固定原型已过期）。"""
         return (
@@ -321,7 +330,12 @@ class DeepDfcHybridCascade:
         enable_ema_adaptation: bool = False,
         return_branch_probs: bool = False,
     ) -> CascadePrediction:
-        """执行完整级联推理（支持 Stage-0 极速早退与可选防投毒在线 EMA 正常原型自适应）。"""
+        """执行完整级联推理（支持 Stage-0 快速筛选与可选防投毒在线 EMA 正常原型微调）。"""
+        if enable_ema_adaptation and self.neural_branch is None:
+            raise RuntimeError(
+                "无法启用在线 EMA 原型微调：当前检查点仅加载了静态 ONNX 模型，"
+                "缺少可更新的 PyTorch 权重文件 (deep_dfc.pt)。"
+            )
         arr = np.asarray(x_raw, dtype=np.float32)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
@@ -501,17 +515,42 @@ class DeepDfcHybridCascade:
             json.loads((in_dir / "meta_fusion.json").read_text(encoding="utf-8"))
         )
 
-        arch = DeepDfcArchConfig(**meta["deep_dfc_arch"])
-        neural_branch = DeepDfcNeuralBranch(arch)
+        neural_branch: DeepDfcNeuralBranch | None = None
         pt_path = in_dir / "deep_dfc.pt"
-        if pt_path.exists():
+        if pt_path.is_file():
+            arch = DeepDfcArchConfig(**meta["deep_dfc_arch"])
+            neural_branch = DeepDfcNeuralBranch(arch)
             state = torch.load(pt_path, map_location=device, weights_only=True)
             neural_branch.load_state_dict(state)
 
         onnx_session: OnnxDeepDfcSession | None = None
         onnx_path = in_dir / "deep_dfc.onnx"
-        if prefer_onnx and onnx_path.exists():
-            onnx_session = OnnxDeepDfcSession(onnx_path)
+        if prefer_onnx and onnx_path.is_file():
+            try:
+                if not is_valid_onnx_artifact(onnx_path):
+                    raise RuntimeError(
+                        f"ONNX 文件损坏或缺少外部权重 sidecar 文件: {onnx_path}"
+                    )
+                onnx_session = OnnxDeepDfcSession(onnx_path)
+            except Exception as exc:  # noqa: BLE001
+                if neural_branch is not None:
+                    logger.warning(
+                        "加载 ONNX 模型 '%s' 失败（%s），自动回退至 PyTorch 权重 '%s'。",
+                        onnx_path,
+                        exc,
+                        pt_path,
+                    )
+                    onnx_session = None
+                else:
+                    raise RuntimeError(
+                        f"加载 ONNX 模型 '{onnx_path}' 失败且缺少 PyTorch 权重 '{pt_path}'：{exc}"
+                    ) from exc
+
+        if onnx_session is None and neural_branch is None:
+            raise FileNotFoundError(
+                f"检查点目录 '{in_dir}' 既无可用 ONNX 模型 (deep_dfc.onnx)，"
+                "也无 PyTorch 权重 (deep_dfc.pt)。"
+            )
 
         return cls(
             preprocessor=preprocessor,

@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 
 from nids.datasets.synthetic import generate_zeek_records
 from nids.runtime.detector import DetectionResult, RealtimeNidsDetector, is_complete_checkpoint
-from nids.runtime.stream import tail_zeek_log
+from nids.runtime.stream import TailCursor, tail_zeek_log
 
 _WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
 _DEFAULT_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
@@ -178,7 +178,7 @@ def create_app(
 
     安全说明：
       - 当传入 `api_key` 或设置环境变量 `NIDS_API_KEY` 时，除 `/api/health` 与 `/` 外，所有接口
-        与 `/ws/alerts` 均强制校验 `X-API-Key`（WebSocket 亦支持 `?token=` 或 `?api_key=`）；
+        均强制校验 `X-API-Key`（WebSocket 支持握手头 `X-API-Key` 或握手后首帧 `{"type":"auth","api_key":"..."}`）；
       - `/ws/alerts` 强制校验 `Origin` 白名单（默认仅放行同源与本地回环，可通过 `NIDS_ALLOWED_ORIGINS` 扩展）；
       - 若模型目录仅含 JSON 元数据而缺少模型权重（例如全新克隆仓库），服务正常启动并返回 `model_not_loaded`。
     """
@@ -205,9 +205,11 @@ def create_app(
         "status": "disabled",
         "log_path": str(watch_log_path) if watch_log_path is not None else None,
         "lines_processed": 0,
+        "record_errors": 0,
         "restarts": 0,
         "last_error": None,
     }
+    watcher_cursor = TailCursor()
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -221,13 +223,26 @@ def create_app(
                 while True:
                     try:
                         watcher_state["status"] = "running"
+                        # 传递持久化 watcher_cursor：即使外层 I/O 异常重启，也从上次偏移恢复而非跳到文件尾
                         async for rec in tail_zeek_log(
-                            watch_log_path, poll_interval_sec=0.25, from_end=True
+                            watch_log_path,
+                            poll_interval_sec=0.25,
+                            from_end=True,
+                            cursor=watcher_cursor,
                         ):
-                            res = det.detect_zeek_record(rec)
-                            watcher_state["lines_processed"] += 1
-                            await store.ingest([res], drift_status=det.get_drift_status())
-                            backoff_sec = 1.0
+                            try:
+                                res = det.detect_zeek_record(rec)
+                                watcher_state["lines_processed"] += 1
+                                await store.ingest([res], drift_status=det.get_drift_status())
+                                backoff_sec = 1.0
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as rec_exc:  # noqa: BLE001
+                                # 单条记录推理/入库异常仅记录并继续消费同块内后续行，绝不重启丢行
+                                watcher_state["record_errors"] += 1
+                                watcher_state["last_error"] = (
+                                    f"record_error: {type(rec_exc).__name__}: {rec_exc}"
+                                )
                     except asyncio.CancelledError:
                         watcher_state["status"] = "stopped"
                         raise
@@ -251,7 +266,7 @@ def create_app(
 
     app = FastAPI(
         title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek)",
-        version="2.0.2",
+        version="2.0.3",
         description="基于可微深度模糊原型 (Deep-DFC)、级联树/神经网络与 Split Conformal 拒识的入侵检测服务",
         lifespan=_lifespan,
     )
@@ -287,7 +302,7 @@ def create_app(
         det = detector_box["instance"]
         return {
             "status": "ok" if det is not None else "model_not_loaded",
-            "version": "2.0.2",
+            "version": "2.0.3",
             "auth_required": bool(configured_key),
             "engine_version": det.engine_version if det else "none",
             "architecture": det.meta.get("architecture", "AFCM-MoE") if det else "none",
@@ -297,6 +312,11 @@ def create_app(
             "num_clusters": det.get_num_prototypes() if det else 0,
             "enable_early_exit": det.enable_early_exit if det else False,
             "enable_ema_adaptation": det.enable_ema_adaptation if det else False,
+            "has_pytorch_weights": (
+                det.cascade_v2.has_pytorch_weights
+                if (det and det.cascade_v2 is not None)
+                else (det.torch_model is not None if det else False)
+            ),
             "conformal_alpha": (
                 det.conformal_guard.alpha
                 if (det and det.conformal_guard is not None)
@@ -323,7 +343,10 @@ def create_app(
     @app.post("/api/ema/toggle", dependencies=[Depends(_require_api_key)])
     async def toggle_ema(req: EmaToggleRequest) -> dict[str, Any]:
         det = _get_detector()
-        return det.set_ema_adaptation(req.enabled)
+        try:
+            return det.set_ema_adaptation(req.enabled)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/ema/reset", dependencies=[Depends(_require_api_key)])
     async def reset_ema() -> dict[str, Any]:

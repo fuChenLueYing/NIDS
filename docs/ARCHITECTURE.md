@@ -1,4 +1,4 @@
-# NIDS v2.0 系统架构与实现说明（`v2.0.2`）
+# NIDS v2.0 系统架构与实现说明（`v2.0.3`）
 
 本文档严格按照当前仓库已实现的代码，说明 **NIDS v2.0** 的流量采集、76 维特征构建、级联模型推理、拒识、解释、漂移监测与 Web 看板安全设计。
 
@@ -17,7 +17,7 @@ flowchart TD
     S0 -->|"其余流及全部越界流"| S1A["Stage 1A: 梯度提升树分支<br/>多分类 LightGBM + CatBoost（原生处理 NaN）"]
     D -->|"稳健缩放值 + 76 维缺失掩码"| S1B["Stage 1B: 深度分支<br/>默认 ONNX 分块推理；启用/更新 EMA 时自动切换动态 PyTorch"]
 
-    subgraph DeepBranch["Stage 1B 深度网络（dynamo 单文件导出 deep_dfc.onnx）"]
+    subgraph DeepBranch["Stage 1B 深度网络（dynamo + external_data=False 单文件 deep_dfc.onnx）"]
         M1["PLR 周期数值嵌入 + TabM 参数共享集成 (K=8)"]
         M2["作用于 7 组特征的双向线性状态空间模块 (Selective-SSM 简化版)"]
         M3["Deep-DFC 模糊原型层<br/>6 正常原型 + 12 攻击原型（Student-t 软归属，可选在线 EMA）"]
@@ -51,7 +51,8 @@ flowchart TD
 
 ### 逐数据源窗口真实口径（避免跨源口径混淆）
 1. **在线实时流（C++20 `StreamFeatureAggregator` 与 Python `ZeekStreamExtractor`）**：
-   - 维护单调递增事件时间水位线 `watermark_ts` 与按 `(ts, seq)` 排序的最小堆，淘汰 `< watermark_ts - W`（2 秒与 10 秒）的过期事件，容忍 Zeek 长连接关闭时输出较早 `start_time` 造成的乱序；
+   - 维护单调递增事件时间水位线 `watermark_ts` 与按 `(ts, seq)` 排序的最小堆，淘汰 `< watermark_ts - W`（2 秒与 10 秒）的过期事件；
+   - **乱序迟到记录的严格自身事件时间口径**：顺序到达记录走 $O(1)$ 哈希快路径；当遇到乱序迟到记录（`ts < watermark_ts`）时，超出水位线窗（`ts < watermark_ts - W`）的记录不写入水位线窗且仅计入自身，仍在水位线窗内的轻度迟到记录按自身 `[ts - W, ts]`（2 秒/10 秒）及 `ev.ts <= ts`（最近 100 条连接）过滤统计，**绝不计入 `ev.ts > ts` 的相对未来事件**；
    - 默认以聚合器自身窗口作为唯一统计来源（`use_external_window_hints=False`），不与 Zeek 脚本的 `&create_expire` 粗略计数双重叠加。
 2. **离线 CIC-DDoS2019 / CSE-CIC-IDS2018（[cicddos2019.py](../src/nids/datasets/cicddos2019.py)）**：
    - 属于**事件时间因果近似**：在未降采样的流块上按 `Timestamp` 计算 `[t - W, t]` 窗口，并在相邻 CSV chunk 之间传递尾部 10 秒（最多 20,000 行）上下文以减少块边界截断。
@@ -64,12 +65,13 @@ flowchart TD
 
 ### 1. Stage 0 早退边界与 Stage 1A 树分支（[cascade_hybrid.py](../src/nids/models/cascade_hybrid.py)、[gbdt_branch.py](../src/nids/models/gbdt_branch.py)）
 - **越界前置拦截**：在执行 Stage-0 之前先计算预截断输入越界幅度 `input_exc`；若越界 Z-Score $\ge 3.0$ 或其 OOD 分量超过阈值，**强制禁止早退**，送入 Stage-1 完整模型与 Conformal 评判。
-- **不屏蔽告警**：运行时对全部流统一执行 Conformal 与 OOD 判定，不再对 `stage0_exited` 流做告警屏蔽。
+- **不屏蔽告警与标志位一致**：运行时对全部流统一执行 Conformal 与 OOD 判定，不再对 `stage0_exited` 流做告警屏蔽；早退流命中 OOD 或 Conformal 拒识时，`is_zero_day_anomaly` 字段与最终预测类别（`ZeroDay_Anomaly` / `ZeroDay_Abstain`）及 ECS 输出保持一致。
 - **Stage 1A**：多分类 `LightGBM` 与 `CatBoost` 直接处理 `NaN`。
 
-### 2. Stage 1B 深度分支与动态 EMA 切换（[deep_dfc_net.py](../src/nids/models/deep_dfc_net.py)、[deep_dfc.py](../src/nids/models/deep_dfc.py)）
-- 深度分支组合 `PLR-TabM`（$K=8$ 共享参数集成）、作用于 7 组特征的双向线性状态空间模块（简化实现）和 `Deep-DFC` Student-t 模糊原型层（6 正常原型 + 12 攻击原型，逐原型逐维正精度向量 $\boldsymbol{\pi}_k \in \mathbb{R}_+^{64}$ 与自由度 $\nu_k \ge 1$），使用 PyTorch `dynamo=True` 导出为单个 `deep_dfc.onnx`。
-- **ONNX 与在线 EMA 联动**：默认静态 ONNX 图中的原型权重固定。当 `enable_ema_adaptation=True` 或已发生至少一次 EMA 原型更新（`ema_updates_applied > 0`）时，`DeepDfcHybridCascade` 自动切换至动态 PyTorch 推理（`/api/health` 的 `backend` 变为 `pytorch-live-ema-...+gbdt`），使原型微调真实作用于后续预测；调用回滚锚点接口后自动恢复 `onnxruntime+gbdt`。在线 EMA 默认关闭。
+### 2. Stage 1B 深度分支、单文件 ONNX 契约与动态 EMA 切换（[deep_dfc_net.py](../src/nids/models/deep_dfc_net.py)、[onnx_export.py](../src/nids/models/onnx_export.py)、[deep_dfc.py](../src/nids/models/deep_dfc.py)）
+- 深度分支组合 `PLR-TabM`（$K=8$ 共享参数集成）、作用于 7 组特征的双向线性状态空间模块（简化实现）和 `Deep-DFC` Student-t 模糊原型层（6 正常原型 + 12 攻击原型，逐原型逐维正精度向量 $\boldsymbol{\pi}_k \in \mathbb{R}_+^{64}$ 与自由度 $\nu_k \ge 1$），使用 `torch.onnx.export(..., dynamo=True, external_data=False)` 将全部权重内嵌导出为**真正单文件 `deep_dfc.onnx`**（不生成 `.onnx.data` sidecar；若覆盖旧导出会清理残留 `.onnx.data`）。
+- **检查点完整性与容错回退**：`is_valid_onnx_artifact` 会解析 ONNX 图并核验任何声明的外部权重文件（兼容旧导出拆分格式）；若 ONNX 文件损坏或缺少 sidecar 且目录中存在 `deep_dfc.pt`（或 v1 `afcm_moe.pt`），加载器会记录警告并自动回退至 PyTorch 权重而不崩溃。
+- **ONNX-only 与在线 EMA 保护**：`DeepDfcHybridCascade.load()` 仅在 `deep_dfc.pt` 存在时才实例化并加载 `DeepDfcNeuralBranch`（不会在 ONNX-only 检查点上构造未训练随机网络）。默认关闭在线 EMA；当已加载 `deep_dfc.pt` 且启用/触发过 EMA 更新时，自动切换至动态 PyTorch 推理（`backend` 变为 `pytorch-live-ema-...+gbdt`），回滚锚点后恢复 `onnxruntime+gbdt`；在 ONNX-only 检查点上尝试启用 EMA 会直接拒绝并返回明确错误（HTTP `400` / `RuntimeError`）。
 
 ---
 

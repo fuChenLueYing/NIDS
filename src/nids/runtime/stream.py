@@ -6,10 +6,21 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from nids.runtime.detector import DetectionResult, RealtimeNidsDetector
+
+
+@dataclass
+class TailCursor:
+    """持久化日志监听游标（用于异常重启恢复字节偏移与半行缓存，绝不退回文件尾丢行）。"""
+
+    offset: int = 0
+    last_ino: int | None = None
+    pending: bytes = b""
+    initialized: bool = False
 
 
 def replay_zeek_jsonl(
@@ -94,25 +105,30 @@ async def tail_zeek_log(
     log_path: str | Path,
     poll_interval_sec: float = 0.25,
     from_end: bool = False,
+    cursor: TailCursor | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """异步增量监听 Zeek JSONL 日志文件。
 
     可靠性保证：
-      1. 仅当监听启动瞬间日志文件**已经存在**且 `from_end=True` 时从文件尾部开始读取；
-         若启动时文件尚不存在、稍后由 Zeek 创建，则一律从字节偏移 0 读取，避免丢失首批日志；
+      1. 若传入持久化 `cursor` 且已初始化，重启时严格从上次保存的字节偏移与半行缓存恢复；
+         首次启动时，仅当文件**已经存在**且 `from_end=True` 才定位到文件尾，后创建文件一律从偏移 0 读取；
       2. 按二进制字节偏移读取并缓存未以 `\\n` 结尾的半行数据，待完整行落盘后再解析；
-      3. 自动识别日志轮转（inode 变更）与截断（文件体积小于当前偏移），重置偏移继续读取；
+      3. 仅在文件轮转（inode 变更）或截断（file_size < offset）时重置偏移；
       4. 单行损坏 JSON 自动跳过，不中断监听循环。
     """
     path = Path(log_path)
-    offset = 0
-    last_ino: int | None = None
-    pending = b""
+    state = cursor if cursor is not None else TailCursor()
 
-    if path.exists():
-        st0 = path.stat()
-        last_ino = st0.st_ino or None
-        offset = st0.st_size if from_end else 0
+    if not state.initialized:
+        if path.exists():
+            st0 = path.stat()
+            state.last_ino = st0.st_ino or None
+            state.offset = st0.st_size if from_end else 0
+        else:
+            state.offset = 0
+            state.last_ino = None
+        state.pending = b""
+        state.initialized = True
 
     while True:
         if not path.exists():
@@ -129,30 +145,44 @@ async def tail_zeek_log(
         file_size = st.st_size
 
         # 检测文件替换/轮转（inode 变化）或截断（file_size < offset）
-        if (last_ino is not None and cur_ino is not None and cur_ino != last_ino) or (
-            file_size < offset
-        ):
-            offset = 0
-            pending = b""
-        last_ino = cur_ino
+        if (
+            state.last_ino is not None and cur_ino is not None and cur_ino != state.last_ino
+        ) or (file_size < state.offset):
+            state.offset = 0
+            state.pending = b""
+        state.last_ino = cur_ino
 
-        if file_size > offset:
+        if file_size > state.offset:
             try:
                 with path.open("rb") as fh:
-                    fh.seek(offset)
+                    fh.seek(state.offset)
                     chunk = fh.read()
-                    offset = fh.tell()
             except OSError:
                 await asyncio.sleep(poll_interval_sec)
                 continue
 
             if chunk:
-                buf = pending + chunk
-                parts = buf.split(b"\n")
-                # 若未以换行符结束，将末尾半行保留至下一次轮询补全
-                pending = parts.pop() if not buf.endswith(b"\n") else b""
+                # 逐行推进字节偏移：即便消费方在处理某行时抛异常并重启监听器，
+                # 同一字节块中尚未消费的后续完整行仍会被重新读取，绝不跳行。
+                buf = state.pending + chunk
+                pending_len = len(state.pending)
+                pos = 0
+                while True:
+                    nl = buf.find(b"\n", pos)
+                    if nl == -1:
+                        remaining_in_chunk = len(buf) - max(pos, pending_len)
+                        state.offset += max(0, remaining_in_chunk)
+                        state.pending = buf[pos:] if pos < len(buf) else b""
+                        break
 
-                for raw_bytes in parts:
+                    raw_bytes = buf[pos:nl]
+                    next_pos = nl + 1
+                    consumed_from_chunk = max(0, next_pos - max(pos, pending_len))
+                    state.offset += consumed_from_chunk
+                    if pos < pending_len <= next_pos:
+                        state.pending = b""
+                    pos = next_pos
+
                     raw = raw_bytes.decode("utf-8", errors="replace").strip()
                     if raw.startswith("{"):
                         try:

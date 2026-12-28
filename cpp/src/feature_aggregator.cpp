@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace nids {
 
@@ -180,7 +181,8 @@ void StreamFeatureAggregator::evict_expired_long(double watermark_ts) {
 
 std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const ZeekFlowRecord& rec) {
-    // 1. 更新单调事件时间水位线并按最小堆淘汰过期事件（兼容 Zeek 长连接乱序到达）
+    // 1. 更新单调事件时间水位线并按最小堆淘汰过期事件
+    const bool is_in_order = (!has_watermark_ || rec.ts >= watermark_ts_);
     if (!has_watermark_ || rec.ts > watermark_ts_) {
         watermark_ts_ = rec.ts;
         has_watermark_ = true;
@@ -192,49 +194,94 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const bool rej_err = is_rej_error_state(rec.conn_state);
     const std::uint64_t seq = ++seq_counter_;
 
-    // 写入 2s 最小堆窗口（若为严重迟到流，计入本条后立即淘汰以免污染后续窗口）
-    time_window_.push(WindowEvent{
-        rec.ts, seq, rec.orig_h, rec.resp_h, rec.resp_p, rec.service, syn_err, rej_err
-    });
+    const bool within_short_wm = (rec.ts >= watermark_ts_ - short_window_sec_);
+    const bool within_long_wm = (rec.ts >= watermark_ts_ - long_window_sec_);
 
-    auto& dst_counter = dst_stats_[rec.resp_h];
-    dst_counter.conn_cnt += 1;
-    if (syn_err) dst_counter.syn_err_cnt += 1;
-    if (rej_err) dst_counter.rej_err_cnt += 1;
+    // 仅将仍在当前水位线有效窗内的记录写入活窗，已过期的迟到流不污染后续窗口
+    if (within_short_wm) {
+        time_window_.push(WindowEvent{
+            rec.ts, seq, rec.orig_h, rec.resp_h, rec.resp_p, rec.service, syn_err, rej_err
+        });
+        auto& dst_counter = dst_stats_[rec.resp_h];
+        dst_counter.conn_cnt += 1;
+        if (syn_err) dst_counter.syn_err_cnt += 1;
+        if (rej_err) dst_counter.rej_err_cnt += 1;
 
-    auto& src_counter = src_stats_[rec.orig_h];
-    src_counter.conn_cnt += 1;
-    src_counter.dport_refcnt[rec.resp_p] += 1;
-
-    // 写入 10s 主机扇出度最小堆窗口
-    long_window_.push(LongGraphEvent{rec.ts, seq, rec.orig_h, rec.resp_h});
-    src_long_dsts_[rec.orig_h][rec.resp_h] += 1;
-    dst_long_srcs_[rec.resp_h][rec.orig_h] += 1;
-
-    const int cur_win2s_dst_cnt = dst_counter.conn_cnt;
-    const int cur_win2s_dst_syn = dst_counter.syn_err_cnt;
-    const int cur_win2s_dst_rej = dst_counter.rej_err_cnt;
-    const int cur_win2s_src_cnt = src_counter.conn_cnt;
-    const int cur_win2s_src_dports = static_cast<int>(src_counter.dport_refcnt.size());
-    const int cur_win10s_src_out = static_cast<int>(src_long_dsts_[rec.orig_h].size());
-    const int cur_win10s_dst_in = static_cast<int>(dst_long_srcs_[rec.resp_h].size());
-
-    // 若当前记录本身已早于水位线窗口下界，读取完本条计数后立刻淘汰以保持窗口洁净
-    if (rec.ts < watermark_ts_ - short_window_sec_) {
-        evict_expired(watermark_ts_);
-    }
-    if (rec.ts < watermark_ts_ - long_window_sec_) {
-        evict_expired_long(watermark_ts_);
+        auto& src_counter = src_stats_[rec.orig_h];
+        src_counter.conn_cnt += 1;
+        src_counter.dport_refcnt[rec.resp_p] += 1;
     }
 
-    // 2. 更新最近 100 条连接环形窗（均摊 O(1)）
+    if (within_long_wm) {
+        long_window_.push(LongGraphEvent{rec.ts, seq, rec.orig_h, rec.resp_h});
+        src_long_dsts_[rec.orig_h][rec.resp_h] += 1;
+        dst_long_srcs_[rec.resp_h][rec.orig_h] += 1;
+    }
+
+    int cur_win2s_dst_cnt = 1;
+    int cur_win2s_dst_syn = syn_err ? 1 : 0;
+    int cur_win2s_dst_rej = rej_err ? 1 : 0;
+    int cur_win2s_src_cnt = 1;
+    int cur_win2s_src_dports = 1;
+    int cur_win10s_src_out = 1;
+    int cur_win10s_dst_in = 1;
+
+    if (is_in_order) {
+        // 顺序快路径：直接 O(1) 读取哈希计数（水位线即本条事件时间，无任何未来事件）
+        const auto& dst_counter = dst_stats_[rec.resp_h];
+        const auto& src_counter = src_stats_[rec.orig_h];
+        cur_win2s_dst_cnt = dst_counter.conn_cnt;
+        cur_win2s_dst_syn = dst_counter.syn_err_cnt;
+        cur_win2s_dst_rej = dst_counter.rej_err_cnt;
+        cur_win2s_src_cnt = src_counter.conn_cnt;
+        cur_win2s_src_dports = static_cast<int>(src_counter.dport_refcnt.size());
+        cur_win10s_src_out = static_cast<int>(src_long_dsts_[rec.orig_h].size());
+        cur_win10s_dst_in = static_cast<int>(dst_long_srcs_[rec.resp_h].size());
+    } else {
+        // 乱序迟到慢路径：严格按该记录自身事件时间窗口 [rec.ts - W, rec.ts] 统计，绝不计入 ev.ts > rec.ts 的相对未来事件
+        if (within_short_wm) {
+            cur_win2s_dst_cnt = 0;
+            cur_win2s_dst_syn = 0;
+            cur_win2s_dst_rej = 0;
+            cur_win2s_src_cnt = 0;
+            std::unordered_set<int> uniq_dports;
+            const double low = rec.ts - short_window_sec_;
+            for (const auto& ev : time_window_.container()) {
+                if (ev.ts < low || ev.ts > rec.ts) continue;
+                if (ev.resp_h == rec.resp_h) {
+                    cur_win2s_dst_cnt += 1;
+                    if (ev.is_syn_err) cur_win2s_dst_syn += 1;
+                    if (ev.is_rej_err) cur_win2s_dst_rej += 1;
+                }
+                if (ev.orig_h == rec.orig_h) {
+                    cur_win2s_src_cnt += 1;
+                    uniq_dports.insert(ev.resp_p);
+                }
+            }
+            cur_win2s_src_dports = static_cast<int>(uniq_dports.size());
+        }
+        if (within_long_wm) {
+            std::unordered_set<std::string> uniq_dsts;
+            std::unordered_set<std::string> uniq_srcs;
+            const double low_l = rec.ts - long_window_sec_;
+            for (const auto& ev : long_window_.container()) {
+                if (ev.ts < low_l || ev.ts > rec.ts) continue;
+                if (ev.orig_h == rec.orig_h) uniq_dsts.insert(ev.resp_h);
+                if (ev.resp_h == rec.resp_h) uniq_srcs.insert(ev.orig_h);
+            }
+            cur_win10s_src_out = static_cast<int>(uniq_dsts.size());
+            cur_win10s_dst_in = static_cast<int>(uniq_srcs.size());
+        }
+    }
+
+    // 2. 更新最近 100 条连接环形窗（均摊 O(1)；乱序迟到记录仅统计 ev.ts <= rec.ts 的历史流）
     if (recent_conns_.size() >= conn_window_size_) {
         const auto oldest = recent_conns_.front();
         recent_conns_.pop_front();
-        auto host_it = recent_host_stats_.find(oldest.first);
+        auto host_it = recent_host_stats_.find(oldest.resp_h);
         if (host_it != recent_host_stats_.end()) {
             host_it->second.total -= 1;
-            auto srv_it = host_it->second.service_cnt.find(oldest.second);
+            auto srv_it = host_it->second.service_cnt.find(oldest.service);
             if (srv_it != host_it->second.service_cnt.end()) {
                 srv_it->second -= 1;
                 if (srv_it->second <= 0) {
@@ -246,10 +293,32 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
             }
         }
     }
-    recent_conns_.emplace_back(rec.resp_h, rec.service);
+    recent_conns_.push_back(RecentConnEvent{rec.ts, rec.resp_h, rec.service});
     auto& recent_host = recent_host_stats_[rec.resp_h];
     recent_host.total += 1;
     recent_host.service_cnt[rec.service] += 1;
+
+    double win100_same_srv_rate = 0.0;
+    if (is_in_order) {
+        win100_same_srv_rate =
+            recent_host.total > 0
+                ? static_cast<double>(recent_host.service_cnt[rec.service]) /
+                      static_cast<double>(recent_host.total)
+                : 0.0;
+    } else {
+        int host_tot = 0;
+        int srv_tot = 0;
+        for (const auto& ev : recent_conns_) {
+            if (ev.ts <= rec.ts && ev.resp_h == rec.resp_h) {
+                host_tot += 1;
+                if (ev.service == rec.service) {
+                    srv_tot += 1;
+                }
+            }
+        }
+        win100_same_srv_rate =
+            host_tot > 0 ? static_cast<double>(srv_tot) / static_cast<double>(host_tot) : 1.0;
+    }
 
     ++total_processed_;
 
@@ -314,12 +383,6 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const double win10s_dst_in_deg = static_cast<double>(
         use_external_window_hints_ ? std::max(cur_win10s_dst_in, rec.win10s_dst_uniq_src_cnt)
                                    : cur_win10s_dst_in);
-
-    const double win100_same_srv_rate =
-        recent_host.total > 0
-            ? static_cast<double>(recent_host.service_cnt[rec.service]) /
-                  static_cast<double>(recent_host.total)
-            : 0.0;
 
     // Group 1: 基础流与传输层特征 (0..11)
     f[0] = dur;

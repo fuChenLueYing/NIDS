@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -17,10 +18,12 @@ from nids.features.schema import CLASS_SEVERITY
 from nids.features.zeek_extractor import FlowMetadata, ZeekStreamExtractor
 from nids.models.afcm_moe import AfcmMoeModel, OodCalibration
 from nids.models.cascade_hybrid import DeepDfcHybridCascade
-from nids.models.onnx_export import OnnxNidsSession
+from nids.models.onnx_export import OnnxNidsSession, is_valid_onnx_artifact
 from nids.runtime.conformal import SplitConformalGuardrail
 from nids.runtime.drift import OnlineDriftMonitor
 from nids.runtime.explain import ThreatExplainer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -124,9 +127,13 @@ def is_complete_checkpoint(directory: str | Path) -> bool:
         has_trees = (ckpt / "stage0_lgbm.txt").is_file() and (
             ckpt / "lgbm_multiclass.txt"
         ).is_file()
-        has_neural = (ckpt / "deep_dfc.onnx").is_file() or (ckpt / "deep_dfc.pt").is_file()
+        has_neural = is_valid_onnx_artifact(ckpt / "deep_dfc.onnx") or (
+            ckpt / "deep_dfc.pt"
+        ).is_file()
         return has_trees and has_neural
-    return (ckpt / "nids_afcm_moe.onnx").is_file() or (ckpt / "afcm_moe.pt").is_file()
+    return is_valid_onnx_artifact(ckpt / "nids_afcm_moe.onnx") or (
+        ckpt / "afcm_moe.pt"
+    ).is_file()
 
 
 class RealtimeNidsDetector:
@@ -167,6 +174,11 @@ class RealtimeNidsDetector:
             self.cascade_v2 = DeepDfcHybridCascade.load(
                 self.model_dir, prefer_onnx=prefer_onnx, device=device
             )
+            if self.enable_ema_adaptation and not self.cascade_v2.has_pytorch_weights:
+                raise RuntimeError(
+                    "无法以 enable_ema_adaptation=True 启动：当前检查点未包含 PyTorch 权重 (deep_dfc.pt)，"
+                    "ONNX-only 模式下静态原型不可在线更新。"
+                )
             self.preprocessor = self.cascade_v2.preprocessor
             self.backend = self.cascade_v2.backend
 
@@ -187,14 +199,34 @@ class RealtimeNidsDetector:
                 num_benign_prototypes=num_benign_protos,
             )
         else:
-            # v1.0 AFCM-MoE 向下兼容加载路径
+            # v1.0 AFCM-MoE 向下兼容加载路径（ONNX 损坏或缺少 sidecar 时自动回退至 afcm_moe.pt）
             self.preprocessor = FlowFeaturePreprocessor.load(self.model_dir / "preprocessor.json")
             self.ood_cal = OodCalibration.from_dict(self.meta.get("ood_calibration", {}))
             onnx_file = self.model_dir / "nids_afcm_moe.onnx"
-            if prefer_onnx and onnx_file.exists():
-                self.onnx_session = OnnxNidsSession(onnx_file)
-                self.backend = "onnxruntime"
-            else:
+            pt_file = self.model_dir / "afcm_moe.pt"
+            loaded_onnx = False
+            if prefer_onnx and onnx_file.is_file():
+                try:
+                    if not is_valid_onnx_artifact(onnx_file):
+                        raise RuntimeError(
+                            f"ONNX 文件损坏或缺少外部权重 sidecar 文件: {onnx_file}"
+                        )
+                    self.onnx_session = OnnxNidsSession(onnx_file)
+                    self.backend = "onnxruntime"
+                    loaded_onnx = True
+                except Exception as exc:  # noqa: BLE001
+                    if pt_file.is_file():
+                        logger.warning(
+                            "加载 v1 ONNX 模型 '%s' 失败（%s），自动回退至 PyTorch 权重 '%s'。",
+                            onnx_file,
+                            exc,
+                            pt_file,
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"加载 v1 ONNX 模型 '{onnx_file}' 失败且缺少 PyTorch 权重 '{pt_file}'：{exc}"
+                        ) from exc
+            if not loaded_onnx:
                 device = "cuda" if torch.cuda.is_available() else "cpu"
                 self.torch_model, _ = AfcmMoeModel.load_checkpoint(self.model_dir, device=device)
                 self.backend = f"pytorch-{device}"
@@ -214,10 +246,22 @@ class RealtimeNidsDetector:
         return self.drift_monitor.status()
 
     def set_ema_adaptation(self, enabled: bool) -> dict[str, Any]:
+        if enabled:
+            if not self.engine_version.startswith("2.") or self.cascade_v2 is None:
+                raise RuntimeError("仅 v2.0 Deep-DFC 引擎支持在线 EMA 原型微调。")
+            if not self.cascade_v2.has_pytorch_weights:
+                raise RuntimeError(
+                    "无法启用在线 EMA：当前检查点未加载 PyTorch 权重 (deep_dfc.pt)，"
+                    "ONNX-only 模式下静态原型不可在线更新。"
+                )
         self.enable_ema_adaptation = bool(enabled)
         return {
             "enable_ema_adaptation": self.enable_ema_adaptation,
             "engine_version": self.engine_version,
+            "has_pytorch_weights": (
+                self.cascade_v2.has_pytorch_weights if self.cascade_v2 is not None else False
+            ),
+            "backend": self.cascade_v2.backend if self.cascade_v2 is not None else self.backend,
         }
 
     def reset_ema_anchors(self) -> dict[str, Any]:
@@ -373,9 +417,7 @@ class RealtimeNidsDetector:
                     confidence=conf,
                     severity=final_severity[i],
                     is_attack=final_is_attack[i],
-                    is_zero_day_anomaly=bool(
-                        (pred.is_ood_suspect[i] or is_abstained[i]) and not pred.stage0_exited[i]
-                    ),
+                    is_zero_day_anomaly=bool(pred.is_ood_suspect[i] or is_abstained[i]),
                     ood_score=float(pred.ood_score[i]),
                     dominant_cluster=int(pred.nearest_proto_idx[i]),
                     min_kernel_distance=float(pred.min_benign_dist[i]),

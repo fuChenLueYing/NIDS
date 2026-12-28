@@ -259,9 +259,12 @@ def export_deep_dfc_to_onnx(
     opset_version: int = 18,
     verify: bool = True,
 ) -> tuple[Path, float]:
-    """将完整 DeepDfcNeuralBranch (PLR-TabM + Selective-SSM + Deep-DFC) 导出为单文件 ONNX。"""
+    """将完整 DeepDfcNeuralBranch (PLR-TabM + Selective-SSM + Deep-DFC) 导出为真正单文件 ONNX（内嵌权重）。"""
     out_path = Path(onnx_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    stale_sidecar = out_path.with_name(out_path.name + ".data")
+    if stale_sidecar.exists():
+        stale_sidecar.unlink()
 
     model_cpu = model.to("cpu").eval()
     dummy_x = torch.randn(4, model_cpu.in_features, dtype=torch.float32)
@@ -285,6 +288,7 @@ def export_deep_dfc_to_onnx(
         ],
         dynamic_shapes=({0: batch_dim}, {0: batch_dim}),
         dynamo=True,
+        external_data=False,
     )
 
     max_diff = 0.0

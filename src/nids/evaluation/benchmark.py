@@ -40,8 +40,38 @@ from nids.features.schema import CANONICAL_CLASSES, CANONICAL_FEATURES, CLASS_TO
 from nids.models.cascade_hybrid import DeepDfcHybridCascade
 from nids.models.deep_dfc_net import OnnxDeepDfcSession
 from nids.runtime.conformal import SplitConformalGuardrail
+from nids.runtime.detector import is_complete_checkpoint
 from nids.runtime.explain import ThreatExplainer
 from nids.training import AfcmMoeTrainer, DeepDfcCascadeTrainer, evaluate_predictions
+from nids.training.v2_trainer import audit_conformal_path
+
+
+def _compute_checkpoint_manifest(ckpt_dir: Path) -> dict[str, dict[str, Any]]:
+    """计算检查点关键文件的字节数与 SHA-256 指纹，便于 eval-only 审计核验。"""
+    tracked = (
+        "model_meta.json",
+        "preprocessor.json",
+        "meta_fusion.json",
+        "conformal.json",
+        "stage0_lgbm.txt",
+        "lgbm_multiclass.txt",
+        "catboost_multiclass.cbm",
+        "deep_dfc.onnx",
+        "deep_dfc.pt",
+    )
+    manifest: dict[str, dict[str, Any]] = {}
+    for fname in tracked:
+        fpath = ckpt_dir / fname
+        if fpath.is_file():
+            h = hashlib.sha256()
+            with fpath.open("rb") as fh:
+                for blk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(blk)
+            manifest[fname] = {
+                "size_bytes": fpath.stat().st_size,
+                "sha256_16": h.hexdigest()[:16],
+            }
+    return manifest
 
 
 def compute_bundle_sha256(bundle: DatasetBundle) -> dict[str, str]:
@@ -550,21 +580,36 @@ def _run_same_split_comparison(
     run_stress: bool = False,
     run_loao: bool = False,
     reuse_existing_v2: bool = False,
+    eval_only: bool = False,
+    prior_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """在同一份带 SHA-256 指纹的 DatasetBundle 上公平对比 v1.0 (AFCM-MoE) 与 v2.0 (Deep-DFC Hybrid Cascade)。"""
+    """在同一份带 SHA-256 指纹的 DatasetBundle 上执行 v2.0 评估（支持 eval-only 复用已有检查点）。"""
     sha = compute_bundle_sha256(bundle)
     active_cls_cnt = int(len(np.unique(bundle.y_test)))
     granularity = (
         f"binary_{active_cls_cnt}class" if active_cls_cnt <= 2 else f"multiclass_{active_cls_cnt}class"
     )
 
-    # 1. 在完全相同测试集上训练或复用已落盘的 v2.0 (Deep-DFC Hybrid Cascade)
-    if reuse_existing_v2 and (ckpt_dir / "model_meta.json").exists() and (ckpt_dir / "deep_dfc.onnx").exists():
+    use_existing = eval_only or reuse_existing_v2
+    if eval_only:
+        if not is_complete_checkpoint(ckpt_dir):
+            raise FileNotFoundError(
+                f"--eval-only 模式要求已有完整检查点，但 '{ckpt_dir}' 缺失必需权重文件。"
+                "已中止以防止重新训练或覆盖权重。"
+            )
+        if not (ckpt_dir / "conformal.json").is_file():
+            raise FileNotFoundError(
+                f"--eval-only 模式要求 '{ckpt_dir / 'conformal.json'}' 存在。"
+            )
+
+    # 1. 在测试集上评估已有检查点或重新训练 v2.0 (Deep-DFC Hybrid Cascade)
+    if use_existing and is_complete_checkpoint(ckpt_dir):
         meta_saved = json.loads((ckpt_dir / "model_meta.json").read_text(encoding="utf-8"))
         cascade = DeepDfcHybridCascade.load(ckpt_dir, prefer_onnx=True, device="cpu")
-        cascade.onnx_session = OnnxDeepDfcSession(
-            ckpt_dir / "deep_dfc.onnx", providers=["CPUExecutionProvider"]
-        )
+        if cascade.onnx_session is not None and (ckpt_dir / "deep_dfc.onnx").is_file():
+            cascade.onnx_session = OnnxDeepDfcSession(
+                ckpt_dir / "deep_dfc.onnx", providers=["CPUExecutionProvider"]
+            )
         t0 = time.perf_counter()
         p_full_cpu = cascade.predict_batch(
             bundle.x_test, enable_early_exit=False, return_branch_probs=True
@@ -590,8 +635,48 @@ def _run_same_split_comparison(
             dataset_name=bundle.dataset_name,
             elapsed_sec=dt_fast,
         ).to_dict()
-        conformal_audit = meta_saved.get("conformal_test_audit", {})
-        branch_reports = meta_saved.get("branch_ablation", {})
+
+        branch_reports: dict[str, dict[str, float]] = {}
+        for bname, bprobs in p_full_cpu.branch_probs.items():
+            brep = evaluate_predictions(
+                bundle.y_test,
+                bprobs,
+                bundle.class_names,
+                model_name=f"v2.0-branch-{bname}",
+                dataset_name=bundle.dataset_name,
+                elapsed_sec=dt_full,
+            )
+            branch_reports[bname] = {
+                "accuracy": brep.accuracy,
+                "macro_f1": brep.macro_f1,
+                "weighted_f1": brep.weighted_f1,
+                "binary_dr": brep.binary_detection_rate,
+                "binary_fpr": brep.binary_false_positive_rate,
+                "roc_auc": brep.binary_roc_auc,
+                "pr_auc": brep.binary_pr_auc,
+            }
+
+        conformal_guard = SplitConformalGuardrail.load(ckpt_dir / "conformal.json")
+        cal_samples = int(
+            meta_saved.get("split_sizes", {}).get(
+                "conformal_cal",
+                meta_saved.get("conformal_test_audit", {}).get("calibration_samples", 0),
+            )
+        )
+        conformal_audit = audit_conformal_path(
+            conformal_guard,
+            p_full_cpu,
+            bundle.y_test,
+            bundle.class_names,
+            calibration_samples=cal_samples,
+        )
+        conformal_audit["early_exit_path"] = audit_conformal_path(
+            conformal_guard,
+            p_fast_cpu,
+            bundle.y_test,
+            bundle.class_names,
+            calibration_samples=cal_samples,
+        )
         train_sec_v2 = float(meta_saved.get("train_seconds", 0.0))
         onnx_diff_v2 = float(meta_saved.get("onnx_max_diff", 0.0))
     else:
@@ -624,6 +709,7 @@ def _run_same_split_comparison(
         "active_class_count": active_cls_cnt,
         "task_granularity": granularity,
         "dataset_sha256": sha,
+        "checkpoint_manifest": _compute_checkpoint_manifest(ckpt_dir),
         "raw_label_counts": bundle.raw_label_counts,
         "meta_fusion_weights": cascade.meta_fusion.to_dict(),
         "stage0_gate": {
@@ -649,8 +735,8 @@ def _run_same_split_comparison(
         },
     }
 
-    # 2. 在 100% 同一份测试集上训练与评估 v1.0 (AFCM-MoE)，确保绝对公平同源对比
-    if run_v1_baseline:
+    # 2. v1.0 (AFCM-MoE) 对比项（eval-only 模式下不重训 v1.0，保留历史参考值并标注来源）
+    if run_v1_baseline and not eval_only:
         v1_cfg = cfg.model_copy(deep=True)
         v1_cfg.training.expert_epochs = min(cfg.training.expert_epochs, 18)
         v1_cfg.training.fusion_epochs = min(cfg.training.fusion_epochs, 18)
@@ -659,6 +745,23 @@ def _run_same_split_comparison(
         )
         entry["afcm_moe_v1_same_split"] = art_v1.eval_report.to_dict()
         entry["train_wall_sec_v1"] = round(art_v1.train_wall_sec, 2)
+    elif eval_only and prior_entry is not None:
+        if "afcm_moe_v1_same_split" in prior_entry:
+            entry["afcm_moe_v1_same_split"] = prior_entry["afcm_moe_v1_same_split"]
+            if "train_wall_sec_v1" in prior_entry:
+                entry["train_wall_sec_v1"] = prior_entry["train_wall_sec_v1"]
+            prior_status = prior_entry.get("v1_reference_status")
+            prior_sha = prior_entry.get("dataset_sha256", {})
+            if isinstance(prior_status, str) and prior_status:
+                entry["v1_reference_status"] = prior_status
+            else:
+                entry["v1_reference_status"] = (
+                    "historical_v1_reference_same_sha"
+                    if prior_sha == sha
+                    else "historical_v1_reference_prior_feature_pipeline"
+                )
+        if "leave_one_attack_out_zeroday" in prior_entry:
+            entry["leave_one_attack_out_zeroday"] = prior_entry["leave_one_attack_out_zeroday"]
 
     if run_stress:
         conformal = SplitConformalGuardrail.load(ckpt_dir / "conformal.json")
@@ -669,7 +772,7 @@ def _run_same_split_comparison(
             cascade, conformal, bundle, seed=cfg.project.seed
         )
 
-    if run_loao:
+    if run_loao and not eval_only:
         entry["leave_one_attack_out_zeroday"] = run_leave_one_attack_out_zeroday_eval(
             bundle, cfg, held_out_class="Reconnaissance"
         )
@@ -686,44 +789,81 @@ def run_full_benchmark_suite(
     run_v1_baseline: bool = True,
     reuse_existing_v2_names: set[str] | None = None,
     sampling_mode: Literal["sample", "full"] = "sample",
+    eval_only: bool = False,
 ) -> dict[str, Any]:
-    """执行同源三库基准、Full/Early-Exit 双路径审计、微基准、LOAO 与对抗/EMA 压测并增量落盘 JSON。"""
-    bundles, sampling_meta = build_causal_dataset_bundles(
-        data_root=Path(data_dir),
-        cache_dir=Path(cache_dir) if cache_dir else None,
-        seed=cfg.project.seed,
-        sampling_mode=sampling_mode,
-    )
+    """执行三库基准、Full/Early-Exit 双路径审计、微基准与压测并增量落盘 JSON。
+
+    当 `eval_only=True` 时，仅加载 `checkpoints_root` 下的已有权重执行纯推理复评，
+    不触发任何训练也不覆盖任何权重文件。
+    """
     ckpt_root = Path(checkpoints_root)
-    out_path = Path(output_json)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    reuse_set = reuse_existing_v2_names or set()
-
-    results: dict[str, Any] = {
-        "version": "2.0.2",
-        "architecture": "Deep-DFC Hybrid Cascade (4-Way Split Conformal + Event-Time Windows)",
-        "sampling_config": sampling_meta,
-        "device": str(cfg.project.device),
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
-        "experiments": {},
-    }
-
     plan = [
         ("unsw_nb15", ckpt_root / "unsw_nb15", True, True),
         ("cicddos2019", ckpt_root / "cicddos2019", False, False),
         ("cicids2018", ckpt_root / "cicids2018", False, False),
         ("combined_3datasets", ckpt_root / "latest", True, False),
     ]
+    if eval_only:
+        missing = [
+            f"{exp_name} ({cdir})"
+            for exp_name, cdir, _, _ in plan
+            if not is_complete_checkpoint(cdir) or not (cdir / "conformal.json").is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                "--eval-only 模式检测到以下检查点缺失权重或 conformal.json："
+                + ", ".join(missing)
+                + "。请先准备好完整检查点，或去掉 --eval-only 进行训练。"
+            )
+
+    out_path = Path(output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    prior_experiments: dict[str, Any] = {}
+    if eval_only and out_path.is_file():
+        try:
+            prior_payload = json.loads(out_path.read_text(encoding="utf-8"))
+            prior_experiments = dict(prior_payload.get("experiments", {}))
+        except (OSError, json.JSONDecodeError):
+            prior_experiments = {}
+
+    bundles, sampling_meta = build_causal_dataset_bundles(
+        data_root=Path(data_dir),
+        cache_dir=Path(cache_dir) if cache_dir else None,
+        seed=cfg.project.seed,
+        sampling_mode=sampling_mode,
+    )
+    reuse_set = reuse_existing_v2_names or set()
+
+    results: dict[str, Any] = {
+        "version": "2.0.3",
+        "evaluation_mode": (
+            "eval_only_reuse_checkpoints" if eval_only else "full_train_and_eval"
+        ),
+        "architecture": "Deep-DFC Hybrid Cascade (4-Way Split Conformal + Event-Time Windows)",
+        "sampling_config": sampling_meta,
+        "v1_reference_note": (
+            "v1.0 已暂停进一步维护；eval-only 模式下保留的历史 v1.0 数值仅作参考"
+            "（其中 CIC 系列 v2.0 使用跨块传递的事件时间特征，v1.0 参考值沿用旧特征批处理结果）。"
+            if eval_only
+            else "同源测试集训练与评估"
+        ),
+        "device": str(cfg.project.device),
+        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "experiments": {},
+    }
+
     for exp_name, cdir, do_stress, do_loao in plan:
         results["experiments"][exp_name] = _run_same_split_comparison(
             exp_name,
             bundles[exp_name],
             cdir,
             cfg,
-            run_v1_baseline=run_v1_baseline,
+            run_v1_baseline=(False if eval_only else run_v1_baseline),
             run_stress=do_stress,
-            run_loao=do_loao,
-            reuse_existing_v2=(exp_name in reuse_set),
+            run_loao=(False if eval_only else do_loao),
+            reuse_existing_v2=(eval_only or (exp_name in reuse_set)),
+            eval_only=eval_only,
+            prior_entry=prior_experiments.get(exp_name),
         )
         # 增量保存，确保任何阶段已完成的权威结果立刻持久化
         out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")

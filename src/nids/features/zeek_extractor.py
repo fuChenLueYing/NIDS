@@ -109,8 +109,8 @@ class ZeekStreamExtractor:
         self._src_long_dsts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self._dst_long_srcs: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
-        # 最近 100 条连接环形窗
-        self._recent_conns: deque[tuple[str, str]] = deque()
+        # 最近 100 条连接环形窗（携带事件时间戳以支持乱序记录的严格因果过滤）
+        self._recent_conns: deque[tuple[float, str, str]] = deque()
         self._recent_host_total: dict[str, int] = defaultdict(int)
         self._recent_host_srv: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
@@ -177,6 +177,7 @@ class ZeekStreamExtractor:
         ja4 = _sanitize_meta_str(rec.get("ja4", ""), default="", max_len=64)
         ja4s = _sanitize_meta_str(rec.get("ja4s", ""), default="", max_len=64)
 
+        is_in_order = (not self._has_watermark) or (ts >= self._watermark_ts)
         if not self._has_watermark or ts > self._watermark_ts:
             self._watermark_ts = ts
             self._has_watermark = True
@@ -187,34 +188,80 @@ class ZeekStreamExtractor:
         self._seq_counter += 1
         seq = self._seq_counter
 
-        heapq.heappush(self._time_window, (ts, seq, orig_h, resp_h, resp_p, service, is_syn, is_rej))
-        self._dst_conn[resp_h] += 1
-        if is_syn:
-            self._dst_syn[resp_h] += 1
-        if is_rej:
-            self._dst_rej[resp_h] += 1
-        self._src_conn[orig_h] += 1
-        self._src_dports[orig_h][resp_p] += 1
+        within_short_wm = ts >= self._watermark_ts - self.short_window_sec
+        within_long_wm = ts >= self._watermark_ts - self.long_window_sec
 
-        heapq.heappush(self._long_window, (ts, seq, orig_h, resp_h))
-        self._src_long_dsts[orig_h][resp_h] += 1
-        self._dst_long_srcs[resp_h][orig_h] += 1
+        if within_short_wm:
+            heapq.heappush(
+                self._time_window, (ts, seq, orig_h, resp_h, resp_p, service, is_syn, is_rej)
+            )
+            self._dst_conn[resp_h] += 1
+            if is_syn:
+                self._dst_syn[resp_h] += 1
+            if is_rej:
+                self._dst_rej[resp_h] += 1
+            self._src_conn[orig_h] += 1
+            self._src_dports[orig_h][resp_p] += 1
 
-        cur_dst_cnt = self._dst_conn[resp_h]
-        cur_dst_syn = self._dst_syn[resp_h]
-        cur_dst_rej = self._dst_rej[resp_h]
-        cur_src_cnt = self._src_conn[orig_h]
-        cur_src_dports = len(self._src_dports[orig_h])
-        cur_src_out_deg = len(self._src_long_dsts[orig_h])
-        cur_dst_in_deg = len(self._dst_long_srcs[resp_h])
+        if within_long_wm:
+            heapq.heappush(self._long_window, (ts, seq, orig_h, resp_h))
+            self._src_long_dsts[orig_h][resp_h] += 1
+            self._dst_long_srcs[resp_h][orig_h] += 1
 
-        if ts < self._watermark_ts - self.short_window_sec:
-            self._evict_expired(self._watermark_ts)
-        if ts < self._watermark_ts - self.long_window_sec:
-            self._evict_expired_long(self._watermark_ts)
+        cur_dst_cnt = 1
+        cur_dst_syn = 1 if is_syn else 0
+        cur_dst_rej = 1 if is_rej else 0
+        cur_src_cnt = 1
+        cur_src_dports = 1
+        cur_src_out_deg = 1
+        cur_dst_in_deg = 1
+
+        if is_in_order:
+            cur_dst_cnt = self._dst_conn[resp_h]
+            cur_dst_syn = self._dst_syn[resp_h]
+            cur_dst_rej = self._dst_rej[resp_h]
+            cur_src_cnt = self._src_conn[orig_h]
+            cur_src_dports = len(self._src_dports[orig_h])
+            cur_src_out_deg = len(self._src_long_dsts[orig_h])
+            cur_dst_in_deg = len(self._dst_long_srcs[resp_h])
+        else:
+            # 乱序迟到慢路径：严格按 [ts - W, ts] 过滤活窗事件，绝不计入 ev_ts > ts 的相对未来事件
+            if within_short_wm:
+                cur_dst_cnt = 0
+                cur_dst_syn = 0
+                cur_dst_rej = 0
+                cur_src_cnt = 0
+                uniq_dports: set[int] = set()
+                low_s = ts - self.short_window_sec
+                for ev_ts, _, ev_orig, ev_resp, ev_dport, _, ev_syn, ev_rej in self._time_window:
+                    if ev_ts < low_s or ev_ts > ts:
+                        continue
+                    if ev_resp == resp_h:
+                        cur_dst_cnt += 1
+                        if ev_syn:
+                            cur_dst_syn += 1
+                        if ev_rej:
+                            cur_dst_rej += 1
+                    if ev_orig == orig_h:
+                        cur_src_cnt += 1
+                        uniq_dports.add(ev_dport)
+                cur_src_dports = len(uniq_dports)
+            if within_long_wm:
+                uniq_dsts: set[str] = set()
+                uniq_srcs: set[str] = set()
+                low_l = ts - self.long_window_sec
+                for ev_ts, _, ev_orig, ev_resp in self._long_window:
+                    if ev_ts < low_l or ev_ts > ts:
+                        continue
+                    if ev_orig == orig_h:
+                        uniq_dsts.add(ev_resp)
+                    if ev_resp == resp_h:
+                        uniq_srcs.add(ev_orig)
+                cur_src_out_deg = len(uniq_dsts)
+                cur_dst_in_deg = len(uniq_srcs)
 
         if len(self._recent_conns) >= self.conn_window_size:
-            old_dst, old_srv = self._recent_conns.popleft()
+            _, old_dst, old_srv = self._recent_conns.popleft()
             self._recent_host_total[old_dst] -= 1
             self._recent_host_srv[old_dst][old_srv] -= 1
             if self._recent_host_srv[old_dst][old_srv] <= 0:
@@ -223,9 +270,24 @@ class ZeekStreamExtractor:
                 self._recent_host_total.pop(old_dst, None)
                 self._recent_host_srv.pop(old_dst, None)
 
-        self._recent_conns.append((resp_h, service))
+        self._recent_conns.append((ts, resp_h, service))
         self._recent_host_total[resp_h] += 1
         self._recent_host_srv[resp_h][service] += 1
+
+        if is_in_order:
+            host_tot = self._recent_host_total[resp_h]
+            win100_same_srv_rate = (
+                self._recent_host_srv[resp_h][service] / host_tot if host_tot > 0 else 0.0
+            )
+        else:
+            host_tot = 0
+            srv_tot = 0
+            for ev_ts, ev_dst, ev_srv in self._recent_conns:
+                if ev_ts <= ts and ev_dst == resp_h:
+                    host_tot += 1
+                    if ev_srv == service:
+                        srv_tot += 1
+            win100_same_srv_rate = srv_tot / host_tot if host_tot > 0 else 1.0
 
         proto_id = encode_protocol(proto)
         service_id = encode_service(service)
@@ -273,11 +335,6 @@ class ZeekStreamExtractor:
             win2s_src_dports = float(cur_src_dports)
             win10s_src_out_deg = float(cur_src_out_deg)
             win10s_dst_in_deg = float(cur_dst_in_deg)
-
-        host_tot = self._recent_host_total[resp_h]
-        win100_same_srv_rate = (
-            self._recent_host_srv[resp_h][service] / host_tot if host_tot > 0 else 0.0
-        )
 
         bps = total_bytes / safe_dur
         pps = total_pkts / safe_dur

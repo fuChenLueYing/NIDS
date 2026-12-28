@@ -1,12 +1,12 @@
 # NIDS v2.0 — 网络入侵检测系统
 
-[![Release](https://img.shields.io/badge/Release-v2.0.2-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Release](https://img.shields.io/badge/Release-v2.0.3-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20CMake-00599C.svg)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8-0A9396.svg)](zeek/scripts/nids_features.zeek)
 [![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/deep_dfc_net.py)
 
-本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.0.2`），在 `v1.0`（`AFCM-MoE`）基础上进行了特征体系、模型结构、运行时安全与工程可移植性迭代。
+本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.0.3`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）基础上进行了特征体系、模型结构、运行时安全与工程可移植性迭代。
 
 系统包含 **Zeek 连接日志采集脚本**、**C++20 / Python 76 维流特征聚合器**、**梯度提升树（LightGBM、CatBoost）与神经网络（含模糊原型层）级联融合引擎**、**Split Conformal 拒识模块**、**TreeSHAP 告警解释**、**ADWIN 风格均值漂移与 PSI 监测** 以及 **支持鉴权的 FastAPI + WebSocket 监控看板**。
 
@@ -14,26 +14,26 @@
 
 ---
 
-## 当前已实现的主要功能（v2.0.2）
+## 当前已实现的主要功能（v2.0.3）
 
 1. **统一 76 维特征与事件时间因果窗口近似**（[schema.py](src/nids/features/schema.py)、[preprocessor.py](src/nids/features/preprocessor.py)、[feature_aggregator.cpp](cpp/src/feature_aggregator.cpp)）
    - 将流记录映射到固定的 76 维特征表，数据源未提供的列保持为 `NaN`（树模型直接使用原生 `NaN` 分裂，深度分支额外输入 76 维二值缺失掩码）。
    - **各数据源窗口口径说明（详见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)）**：
-     - **在线 C++20 / Python 聚合器**：采用事件时间水位线与最小堆淘汰维护 2 秒/10 秒滚动窗口及最近 100 条连接统计（容忍长连接结束导致的乱序到达，默认忽略 Zeek 侧 `&create_expire` 计数以避免双重统计），不将 IP 地址输入模型；
-     - **离线 CIC 数据集**：按原始 `Timestamp` 跨 chunk 传递 10 秒尾部状态后计算事件时间因果窗口；
+     - **在线 C++20 / Python 聚合器**：采用事件时间水位线与最小堆淘汰维护 2 秒/10 秒滚动窗口及最近 100 条连接统计；乱序迟到记录按其自身 `[t - W, t]`（2 秒/10 秒）及 `ev.ts <= t`（100 流）统计，不计入相对未来事件，已过期迟到记录不污染水位线窗口；默认忽略 Zeek 侧 `&create_expire` 计数以避免双重统计，且不将 IP 地址输入模型；
+     - **离线 CIC 数据集**：按原始 `Timestamp` 跨 chunk 传递 10 秒尾部状态后计算事件时间因果窗口近似；
      - **离线 UNSW-NB15**：原始数据无流时间戳，对应窗口槽位使用数据集自带的最近 100 连接统计列（`ct_dst_ltm` / `ct_src_ltm` 等）作为代理特征，并非真实 2 秒/10 秒时间窗。
 
 2. **Zeek 6/7/8 采集脚本、日志监听与跨平台 C++20 核心**（[zeek/](zeek/)、[cpp/](cpp/)、[stream.py](src/nids/runtime/stream.py)）
    - [nids_features.zeek](zeek/scripts/nids_features.zeek) 采集基础流统计、TCP 握手时延、TLS/DNS/HTTP 字段、基于规则的 QUIC/DoH 标记以及简化的 JA4/JA4S 风格握手摘要（注：非完整 FoxIO JA4+ 规范实现，不含 ALPN 与扩展列表哈希）。
-   - 后台 Zeek 日志监听 (`tail_zeek_log`) 仅在服务启动时文件**已存在**的情况下从尾部开始；后来创建的文件从字节偏移 `0` 读取，并处理半行写入、轮转/截断与损坏 JSON 行，异常时自动重启并在 `/api/health` 暴露监听状态。
+   - 后台 Zeek 日志监听（`tail_zeek_log` + `TailCursor`）仅在服务启动时文件**已存在**的情况下从尾部开始，后创建的文件从偏移 `0` 读取；采用逐行字节偏移推进、单条记录检测异常隔离（在 `/api/health` 记录 `record_errors` 而不重启跳过同块后续行）与持久化游标恢复，处理半行写入、轮转/截断与损坏 JSON 行。
    - `nids-core` 使用标准 CMake + C++20 构建，支持 Linux、macOS 与 Windows。
 
 3. **v2.0 级联检测引擎（代码名称：`Deep-DFC Hybrid Cascade`）**（[src/nids/models/](src/nids/models/)）
-   - **Stage 0 快速筛选 + 预截断越界前置拦截**：在执行 Stage-0 早退前先计算预截断输入越界分，越界异常流禁止早退；运行时不再屏蔽早退流的 OOD/Conformal 检查。早退开关可按场景启停。
+   - **Stage 0 快速筛选 + 预截断越界前置拦截**：在执行 Stage-0 早退前先计算预截断输入越界分，越界异常流禁止早退；运行时不再屏蔽早退流的 OOD/Conformal 检查，且早退流命中 OOD 或 Conformal 拒识时 `is_zero_day_anomaly` 字段与最终告警标签保持一致。早退开关可按场景启停。
    - **Stage 1A 树分支**：多分类 `LightGBM` 与 `CatBoost`（原生处理 `NaN`）。
-   - **Stage 1B 深度分支**：由 `PLR-TabM`、作用于 7 组特征的双向线性状态空间模块（简化实现）与 `Deep-DFC` Student-t 模糊原型层（6 正常原型 + 12 攻击原型，逐原型逐维缩放权重）组成，通过新版 PyTorch `dynamo` 导出器导出为单个 `deep_dfc.onnx`。
-   - **在线 EMA 原型微调（默认关闭）**：启用或已发生原型更新时，Stage-1B 自动由静态 ONNX 切换为动态 PyTorch 推理，确保 EMA 更新真实作用于后续检测结果；回滚至初始锚点后恢复 ONNX 后端。
-   - 保留 `v1.0`（`AFCM-MoE`，权重文件 `afcm_moe.pt` / `nids_afcm_moe.onnx`）训练与加载路径。
+   - **Stage 1B 深度分支与 ONNX 契约**：由 `PLR-TabM`、作用于 7 组特征的双向线性状态空间模块（简化实现）与 `Deep-DFC` Student-t 模糊原型层（6 正常原型 + 12 攻击原型，逐原型逐维缩放权重）组成，使用 PyTorch `dynamo=True, external_data=False` 导出为内嵌权重的真正单文件 `deep_dfc.onnx`（不生成 `.onnx.data` sidecar）。完整性检查会校验历史外部权重文件是否存在；ONNX 加载失败时自动回退 `deep_dfc.pt`。
+   - **在线 EMA 原型微调（默认关闭，需加载 `deep_dfc.pt`）**：启用或已发生原型更新时，Stage-1B 自动由静态 ONNX 切换为动态 PyTorch 推理，确保 EMA 更新真实作用于后续检测结果；回滚至初始锚点后恢复 ONNX 后端。若检查点为 ONNX-only（不含 `deep_dfc.pt`），则拒绝开启 EMA（API 返回 HTTP `400`），绝不实例化未训练随机网络。
+   - 保留 `v1.0`（`AFCM-MoE`，已暂停进一步维护，权重文件 `afcm_moe.pt` / `nids_afcm_moe.onnx`）加载兼容路径。
 
 4. **拒识、解释、漂移监测与安全边界**（[src/nids/runtime/](src/nids/runtime/)、[index.html](src/nids/web/index.html)）
    - **纯全局四分集 Split Conformal**：在全程未参与训练、早停与融合的独立校准折上计算全局有限样本分位数 `q_hat`（默认 `mode="global"`，移除了旧版混用部分类别阈值与 `0.995` 人工截断），并严格区分“Conformal 集合覆盖率”与“OOD 触发拒识”。
@@ -43,25 +43,25 @@
 
 ---
 
-## 离线测试中数据摘要（v2.0 vs v1.0，同一 76 维测试集）
+## 离线测试中数据摘要（v2.0 实测 vs 历史 v1.0 参考值）
 
 > 以下均为本机环境（RTX 3060 Laptop GPU + CPU ONNX Runtime）在公开数据集上的**离线测试中数据**（见 [artifacts/benchmark_results_v2.json](artifacts/benchmark_results_v2.json)）。其中 **UNSW-NB15** 为官方全量分割，**CIC-DDoS2019** 与 **CSE-CIC-IDS2018** 为**配额抽样子集**（详见 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）。
-> **评测口径说明**：`v2.0.2` 在不重训 `v2.0.1` 模型权重的前提下，已用新代码（纯全局 Split Conformal、Stage-0 越界前置拦截、Full/Early-Exit 双路径审计、EMA 动态 PyTorch 差分与跨 chunk 10 秒尾部传递）对 4 组本地权重完成了全量纯推理重评并刷新 JSON；其中 `v1.0` 对照数据保留自 `v2.0.1` 同源样本（UNSW 测试集 SHA-256 完全一致，CIC 系列标签集 `y_test` SHA-256 完全一致、跨 chunk 特征有极少量块首差异）。
+> **评测口径说明**：`v2.0.3` 通过 `nids benchmark --eval-only` 在不重训模型权重的前提下，对 4 组本地权重执行纯推理复评并写入权重指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.0 SHA-256 一致；CIC 系列 v2.0 采用跨 chunk 10 秒尾部特征而历史 v1.0 参考值沿用旧特征批处理，并非逐条特征完全同源输入）。
 
 | 评测数据集（类型 / 测试样本数） | 版本 | Accuracy | Macro-F1 | Weighted-F1 | Binary DR | Binary FPR | ROC-AUC | PR-AUC |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **UNSW-NB15** *(官方全量 8 类 / 82,332)* | v1.0 | **77.04%** | 49.52% | 77.63% | 97.09% | **22.91%** | 0.9805 | 0.9859 |
+| **UNSW-NB15** *(官方全量 8 类 / 82,332)* | 历史 v1.0 参考 | **77.04%** | 49.52% | 77.63% | 97.09% | **22.91%** | 0.9805 | 0.9859 |
 | | v2.0 | 74.94% | **52.16%** | **77.65%** | **98.48%** | 28.71% | **0.9826** | **0.9873** |
-| **CSE-CIC-IDS2018** *(配额抽样 6 类时序 / 82,823)* | v1.0 | **89.03%** | 81.79% | **88.55%** | 91.05% | **1.71%** | 0.9822 | 0.9832 |
+| **CSE-CIC-IDS2018** *(配额抽样 6 类时序 / 82,823)* | 历史 v1.0 参考 | **89.03%** | 81.79% | **88.55%** | 91.05% | **1.71%** | 0.9822 | 0.9832 |
 | | v2.0 | 87.92% | **81.84%** | 87.82% | **92.16%** | 2.85% | **0.9854** | **0.9856** |
-| **CIC-DDoS2019** *(配额抽样 2 类二分类 / 152,353)* | v1.0 | **99.88%** | **99.79%** | **99.88%** | 99.98% | **0.62%** | 0.999985 | 0.999997 |
+| **CIC-DDoS2019** *(配额抽样 2 类二分类 / 152,353)* | 历史 v1.0 参考 | **99.88%** | **99.79%** | **99.88%** | 99.98% | **0.62%** | 0.999985 | 0.999997 |
 | | v2.0 | 99.79% | 99.62% | 99.79% | 99.98% | 1.18% | **0.999990** | **0.999998** |
-| **三库合并** *(10 类 / 317,508)* | v1.0 | **90.86%** | **73.16%** | **91.77%** | 97.84% | **9.48%** | 0.9942 | 0.9973 |
+| **三库合并** *(10 类 / 317,508)* | 历史 v1.0 参考 | **90.86%** | **73.16%** | **91.77%** | 97.84% | **9.48%** | 0.9942 | 0.9973 |
 | | v2.0 | 89.62% | 72.12% | 90.98% | **98.31%** | 12.39% | **0.9946** | **0.9974** |
 
-- **纯全局 Split Conformal 双路径审计（测试中数据，$\alpha=0.05$）**：Full 路径实测覆盖率为 `91.97%`（UNSW）、`90.81%`（CIC-IDS2018）、`88.71%`（CIC-DDoS2019）、`93.25%`（三库合并）；默认 Early-Exit 路径覆盖率基本一致（`91.97%` / `90.80%` / `93.22%`，CIC-DDoS2019 为 `82.75%`），Stage-0 早退攻击漏放率为 `0.00%`（UNSW）至 `0.43%`（CIC-IDS2018）。
+- **纯全局 Split Conformal 与早退攻击分流审计（测试中数据，$\alpha=0.05$）**：Full 路径实测覆盖率为 `91.97%`（UNSW）、`90.81%`（CIC-IDS2018）、`88.71%`（CIC-DDoS2019）、`93.25%`（三库合并）；默认 Early-Exit 路径下，明确拆分**攻击早退路由率**与**最终早退漏检率**：UNSW 两者均为 `0.0000%`；CIC-DDoS2019 路由率为 `0.0086%`，但全部 `0.0086%` 均被 Conformal 护栏挽救，**最终早退漏检率为 `0.0000%`**；CIC-IDS2018 与三库合并最终早退漏检率分别为 `0.4326%` 与 `0.2401%`。
 - **LOAO 留出测试客观说明（UNSW `Reconnaissance`）**：测试中总捕获率 `87.16%` 全部来自监督分类器向其他攻击类的跨类泛化，纯 OOD/Conformal 在当时 `0.02%` 正常拒识阈值下带来的**独立新增捕获率为 `0.00%`**（纯几何 OOD 连续排序 ROC-AUC 为 `0.9895`）。
-- 更多逐类数据、EMA 推理差分、延迟测试（含 15% 低正常占比下的 `0.898×–0.955×` 减速）与局限性请见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) 与 [docs/V2_VS_V1_COMPARISON.md](docs/V2_VS_V1_COMPARISON.md)。
+- 更多逐类数据、EMA 推理差分、延迟测试与局限性请见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) 与 [docs/V2_VS_V1_COMPARISON.md](docs/V2_VS_V1_COMPARISON.md)。
 
 ---
 
@@ -113,7 +113,11 @@ nids train --dataset synthetic --save-dir artifacts/checkpoints/demo
 # 使用本地公开数据集训练
 nids train --dataset combined --data-dir /path/to/datasets_root --save-dir artifacts/checkpoints/latest
 
-# 复现同源基准（--mode sample 为配额抽样子集，--mode full 为全量读取）
+# 使用已有检查点执行纯推理复评（不重训也不覆盖权重，直接复现 eval-only 报告数据）
+nids benchmark --data-dir /path/to/datasets_root --mode sample --eval-only \
+  --checkpoints-root artifacts/checkpoints --output-json artifacts/benchmark_results_v2.json
+
+# 从头训练并重跑基准（--mode sample 为配额抽样子集，--mode full 为全量读取；可加 --skip-v1 跳过 v1.0）
 nids benchmark --data-dir /path/to/datasets_root --mode sample --output-json artifacts/benchmark_results_v2.json
 ```
 

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
+import onnx
 import pytest
 from fastapi.testclient import TestClient
+from onnx.external_data_helper import convert_model_to_external_data
 from starlette.websockets import WebSocketDisconnect
 from typer.testing import CliRunner
 
@@ -19,6 +22,8 @@ from nids.datasets.synthetic import (
     generate_zeek_records,
     write_sample_zeek_jsonl,
 )
+from nids.models.cascade_hybrid import DeepDfcHybridCascade
+from nids.models.onnx_export import is_valid_onnx_artifact
 from nids.runtime import (
     AdwinDetector,
     OnlineDriftMonitor,
@@ -29,7 +34,7 @@ from nids.runtime import (
     replay_zeek_jsonl,
 )
 from nids.runtime.detector import is_complete_checkpoint
-from nids.runtime.stream import tail_zeek_log
+from nids.runtime.stream import TailCursor, tail_zeek_log
 from nids.training import DeepDfcCascadeTrainer
 
 
@@ -378,3 +383,251 @@ async def test_zeek_log_tailer_late_creation_partial_line_malformed_and_truncati
         fh.write(b'{"uid":"u6","ts":6.0}\n')
     await asyncio.wait_for(task, timeout=2.0)
     assert [r["uid"] for r in received] == ["u1", "u2", "u3", "u4", "u5", "u6"]
+
+
+def _train_tiny_v2_ckpt(ckpt_dir: Path, seed: int = 33) -> tuple[Path, object]:
+    bundle = build_synthetic_bundle(num_records=500, seed=seed)
+    cfg = NidsConfig()
+    cfg.project.device = "cpu"
+    cfg.v2.stage0_n_estimators = 20
+    cfg.v2.lgbm_n_estimators = 25
+    cfg.v2.catboost_iterations = 25
+    cfg.v2.use_catboost = False
+    cfg.v2.tabm_hidden_dim = 32
+    cfg.v2.tabm_num_blocks = 1
+    cfg.v2.tabm_ensemble_size = 4
+    cfg.v2.plr_num_frequencies = 4
+    cfg.v2.ssm_d_model = 16
+    cfg.v2.metric_dim = 16
+    cfg.v2.num_benign_prototypes = 3
+    cfg.v2.num_attack_prototypes = 4
+    cfg.v2.deep_epochs = 3
+    cfg.v2.deep_batch_size = 128
+    art = DeepDfcCascadeTrainer(cfg).fit_and_evaluate(
+        bundle, save_dir=ckpt_dir, export_onnx=True, verbose=False
+    )
+    return ckpt_dir, art
+
+
+def test_single_file_onnx_missing_sidecar_fallback_and_onnx_only_ema_guard(
+    tmp_path: Path,
+) -> None:
+    """验收：真正单文件 ONNX 无 .onnx.data、缺失外部数据检测与回退、ONNX-only 禁止随机权重 EMA。"""
+    ckpt_dir, art = _train_tiny_v2_ckpt(tmp_path / "ckpt_full", seed=33)
+
+    # 1. 新导出为真正单文件 ONNX，不得生成 .onnx.data sidecar
+    onnx_file = ckpt_dir / "deep_dfc.onnx"
+    assert onnx_file.is_file()
+    assert not (ckpt_dir / "deep_dfc.onnx.data").exists()
+    assert is_valid_onnx_artifact(onnx_file)
+    assert is_complete_checkpoint(ckpt_dir)
+
+    # 校验新的三项早退攻击分流指标均已落盘且满足 routed == rescued + final_missed
+    ee_audit = art.conformal_test_audit["early_exit_path"]  # type: ignore[attr-defined]
+    assert "attack_early_routed_rate" in ee_audit
+    assert "attack_early_routed_rescued_by_guard_rate" in ee_audit
+    assert "attack_final_missed_via_early_exit_rate" in ee_audit
+    assert "attack_escaped_via_early_exit_rate" not in ee_audit
+    assert np.isclose(
+        ee_audit["attack_early_routed_rate"],
+        ee_audit["attack_early_routed_rescued_by_guard_rate"]
+        + ee_audit["attack_final_missed_via_early_exit_rate"],
+        atol=1e-5,
+    )
+
+    # 2. 构造外部权重版 .onnx + .onnx.data 后删除 .onnx.data：验证完整性检测与 PyTorch 回退
+    sidecar_dir = tmp_path / "ckpt_broken_sidecar"
+    shutil.copytree(ckpt_dir, sidecar_dir)
+    ext_model = onnx.load_model(str(sidecar_dir / "deep_dfc.onnx"))
+    convert_model_to_external_data(
+        ext_model,
+        all_tensors_to_one_file=True,
+        location="deep_dfc.onnx.data",
+        size_threshold=0,
+    )
+    onnx.save_model(ext_model, str(sidecar_dir / "deep_dfc.onnx"))
+    assert (sidecar_dir / "deep_dfc.onnx.data").is_file()
+    assert is_valid_onnx_artifact(sidecar_dir / "deep_dfc.onnx")
+
+    (sidecar_dir / "deep_dfc.onnx.data").unlink()
+    assert not is_valid_onnx_artifact(sidecar_dir / "deep_dfc.onnx")
+    # 存在 deep_dfc.pt 时应自动回退至 PyTorch 而非崩溃
+    assert is_complete_checkpoint(sidecar_dir)
+    fallback_cascade = DeepDfcHybridCascade.load(sidecar_dir, prefer_onnx=True, device="cpu")
+    assert fallback_cascade.onnx_session is None
+    assert fallback_cascade.has_pytorch_weights
+    assert fallback_cascade.backend.startswith("pytorch-")
+
+    # 同时删除 deep_dfc.pt 后，完整性检查必须返回 False 且加载报错
+    (sidecar_dir / "deep_dfc.pt").unlink()
+    assert not is_complete_checkpoint(sidecar_dir)
+    with pytest.raises(RuntimeError):
+        DeepDfcHybridCascade.load(sidecar_dir, prefer_onnx=True, device="cpu")
+
+    # 3. ONNX-only 检查点（仅含单文件 deep_dfc.onnx，不含 deep_dfc.pt）：推理正常，EMA 必须被拒绝
+    onnx_only_dir = tmp_path / "ckpt_onnx_only"
+    shutil.copytree(ckpt_dir, onnx_only_dir)
+    (onnx_only_dir / "deep_dfc.pt").unlink()
+    assert is_complete_checkpoint(onnx_only_dir)
+
+    det = RealtimeNidsDetector(onnx_only_dir, prefer_onnx=True)
+    assert det.cascade_v2 is not None
+    assert det.cascade_v2.neural_branch is None
+    assert det.cascade_v2.has_pytorch_weights is False
+    recs, _ = generate_zeek_records(num_records=6, seed=44)
+    res_list = det.detect_zeek_batch(recs)
+    assert len(res_list) == 6
+
+    with pytest.raises(RuntimeError, match="deep_dfc.pt"):
+        det.set_ema_adaptation(True)
+    with pytest.raises(RuntimeError, match="deep_dfc.pt"):
+        det.cascade_v2.predict_batch(
+            np.zeros((2, 76), dtype=np.float32),
+            enable_early_exit=False,
+            enable_ema_adaptation=True,
+        )
+
+    app = create_app(model_dir=onnx_only_dir, alert_log_path=tmp_path / "onnx_only_alerts.jsonl")
+    client = TestClient(app)
+    assert client.get("/api/health").json()["has_pytorch_weights"] is False
+    r_toggle = client.post("/api/ema/toggle", json={"enabled": True})
+    assert r_toggle.status_code == 400
+    assert "deep_dfc.pt" in r_toggle.json()["detail"]
+
+
+def test_early_exit_ood_and_conformal_keep_zero_day_flag_consistent(tmp_path: Path) -> None:
+    """验收：早退流命中 Conformal 拒识或 OOD 时，is_zero_day_anomaly 必须为 True，与标签和 ECS 一致。"""
+    ckpt_dir, _ = _train_tiny_v2_ckpt(tmp_path / "ckpt_ee_flag", seed=55)
+    det = RealtimeNidsDetector(ckpt_dir, prefer_onnx=True, enable_early_exit=True)
+    assert det.cascade_v2 is not None
+    assert det.conformal_guard is not None
+
+    # 构造一条保证走 Stage-0 早退的记录（将 Stage-0 阈值调高至 1.0 确保早退触发）
+    det.cascade_v2.stage0_gate.safe_attack_prob_threshold = 1.0
+    recs, _ = generate_zeek_records(num_records=5, seed=56)
+
+    # Case 1: 早退流触发 Conformal 空集拒识（q_hat = -1.0 使任何概率都拒识）
+    orig_q = det.conformal_guard.q_hat
+    det.conformal_guard.q_hat = -1.0
+    out_conf = det.detect_zeek_batch(recs[:2])
+    assert any(r.stage0_exited for r in out_conf)
+    for r in out_conf:
+        if r.stage0_exited:
+            assert r.predicted_class == "ZeroDay_Abstain"
+            assert r.is_conformal_abstain is True
+            assert r.is_attack is True
+            assert r.is_zero_day_anomaly is True
+            assert r.to_ecs_dict()["threat"]["is_zero_day_anomaly"] is True
+
+    # Case 2: 关闭 Conformal，直接模拟 Stage-0 早退流同时命中 OOD（检验 detector.py 标志位一致性）
+    det.conformal_guard.q_hat = orig_q
+    det.conformal_guard = None
+    orig_predict = det.cascade_v2.predict_batch
+
+    def _predict_with_early_exit_ood(x_raw: np.ndarray, **kwargs: object):
+        pred = orig_predict(x_raw, **kwargs)  # type: ignore[arg-type]
+        pred.stage0_exited[:] = True
+        pred.preds[:] = 0
+        pred.is_ood_suspect[:] = True
+        pred.ood_score[:] = det.cascade_v2.meta_fusion.ood_threshold + 1.0  # type: ignore[union-attr]
+        return pred
+
+    det.cascade_v2.predict_batch = _predict_with_early_exit_ood  # type: ignore[method-assign]
+    try:
+        out_ood = det.detect_zeek_batch(recs[2:4])
+        assert all(r.stage0_exited for r in out_ood)
+        for r in out_ood:
+            assert r.predicted_class == "ZeroDay_Anomaly"
+            assert r.is_attack is True
+            assert r.is_zero_day_anomaly is True
+            assert r.to_ecs_dict()["threat"]["is_zero_day_anomaly"] is True
+    finally:
+        det.cascade_v2.predict_batch = orig_predict  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_zeek_watcher_cursor_restart_and_per_record_error_isolation(
+    tmp_path: Path,
+) -> None:
+    """验收：同块多行中处理首行抛异常或重启 tail_zeek_log 时，后续合法记录绝不丢失。"""
+    # 1. TailCursor 逐行字节偏移恢复：一次写入 u1/u2，消费 u1 后中断重启，u2 必须可读到
+    log_path = tmp_path / "cursor_test.log"
+    cursor = TailCursor()
+    log_path.write_bytes(b'{"uid":"u1","ts":1.0}\n{"uid":"u2","ts":2.0}\n')
+
+    first_batch: list[str] = []
+    async for rec in tail_zeek_log(log_path, poll_interval_sec=0.02, from_end=False, cursor=cursor):
+        first_batch.append(str(rec["uid"]))
+        break  # 模拟处理 u1 后抛异常中断
+
+    second_batch: list[str] = []
+    async for rec in tail_zeek_log(log_path, poll_interval_sec=0.02, from_end=True, cursor=cursor):
+        second_batch.append(str(rec["uid"]))
+        break
+
+    assert first_batch == ["u1"]
+    assert second_batch == ["u2"]
+
+    # 2. FastAPI 后台监听器：同块写入 u1/u2，模拟 u1 检测抛异常，u2 仍须成功入库且不触发重启
+    ckpt_dir, _ = _train_tiny_v2_ckpt(tmp_path / "ckpt_watch", seed=66)
+    watch_log = tmp_path / "live_zeek.log"
+    app = create_app(
+        model_dir=ckpt_dir,
+        alert_log_path=tmp_path / "watch_alerts.jsonl",
+        zeek_log_path=watch_log,
+    )
+
+    recs, _ = generate_zeek_records(num_records=2, seed=67)
+    recs[0]["uid"] = "bad_u1"
+    recs[1]["uid"] = "good_u2"
+
+    # 通过 monkeypatch 注入仅针对 bad_u1 的运行时异常
+    orig_detect = RealtimeNidsDetector.detect_zeek_record
+
+    def _flaky_detect(self: RealtimeNidsDetector, record: dict[str, object]):
+        if record.get("uid") == "bad_u1":
+            raise ValueError("simulated single-record failure")
+        return orig_detect(self, record)
+
+    RealtimeNidsDetector.detect_zeek_record = _flaky_detect  # type: ignore[method-assign]
+    try:
+        with TestClient(app) as client:
+            watch_log.write_text(
+                json.dumps(recs[0]) + "\n" + json.dumps(recs[1]) + "\n",
+                encoding="utf-8",
+            )
+            # 轮询等待后台任务消费完毕（poll_interval_sec=0.25）
+            import time
+
+            deadline = time.monotonic() + 3.0
+            health_watcher: dict[str, object] = {}
+            while time.monotonic() < deadline:
+                health_watcher = client.get("/api/health").json()["zeek_watcher"]
+                if int(health_watcher.get("lines_processed", 0)) >= 1:  # type: ignore[arg-type]
+                    break
+                time.sleep(0.1)
+
+            assert health_watcher["record_errors"] == 1
+            assert health_watcher["lines_processed"] == 1
+            assert health_watcher["restarts"] == 0
+            assert client.get("/api/metrics").json()["total_flows"] == 1
+    finally:
+        RealtimeNidsDetector.detect_zeek_record = orig_detect  # type: ignore[method-assign]
+
+
+def test_cli_benchmark_eval_only_fails_without_checkpoints(tmp_path: Path) -> None:
+    """验收：nids benchmark --eval-only 在缺少已有检查点时必须快速失败而非触发训练。"""
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        [
+            "benchmark",
+            "--data-dir",
+            str(tmp_path),
+            "--checkpoints-root",
+            str(tmp_path / "empty_ckpts"),
+            "--eval-only",
+        ],
+    )
+    assert res.exit_code == 2
+    assert "--eval-only" in res.output or "缺失" in res.output

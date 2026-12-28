@@ -155,26 +155,68 @@ void test_zeek_parser_and_v2_inductive_graph_aggregator() {
     require(std::fabs(quic_feats[75] - expected_evicted_fanout) < 1e-9,
             "Expired 10s inductive graph entries must be evicted");
 
-    // 4. 乱序到达（模拟 Zeek 长连接结束后晚到更早 start_time）与相同时间戳淘汰边界测试
+    // 4. 乱序到达（模拟 Zeek 长连接结束后晚到更早 start_time）：严格验证 2s / 10s / 100 流均无相对未来泄漏
     nids::StreamFeatureAggregator ooo_agg(2.0, 100, 10.0, false);
     nids::ZeekFlowRecord r1;
-    r1.ts = 100.0; r1.orig_h = "10.0.0.1"; r1.resp_h = "10.0.0.2"; r1.resp_p = 80; r1.conn_state = "SF";
+    r1.ts = 100.0; r1.orig_h = "10.0.0.1"; r1.resp_h = "10.0.0.2"; r1.resp_p = 80;
+    r1.service = "http"; r1.conn_state = "SF";
+
     nids::ZeekFlowRecord r2 = r1;
-    r2.ts = 101.5;
+    r2.ts = 101.5; r2.resp_p = 443; r2.service = "ssl";
+
+    // 已超出 2s 水位线窗 (101.5 - 2.0 = 99.5) 的迟到流：其自身 [96, 98] 仅含它自己（绝不可看到 r1/r2）
     nids::ZeekFlowRecord r_late = r1;
-    r_late.ts = 98.0; // 早于 watermark (101.5) - 2.0 = 99.5，属于迟到记录
+    r_late.ts = 98.0; r_late.resp_p = 80; r_late.service = "http";
+
+    // 仍在 2s 水位线窗内的轻度迟到流 (100.5)：其自身 [98.5, 100.5] 仅应看到 r1(100.0) 与自己(100.5)，绝不可看到 r2(101.5)
+    nids::ZeekFlowRecord r_mid = r1;
+    r_mid.ts = 100.5; r_mid.resp_p = 8080; r_mid.service = "http";
+
+    // 新顺序流 (102.5)：cutoff = 100.5，淘汰 r1(100.0)，保留 r_mid(100.5) + r2(101.5) + r3(102.5) = 3
     nids::ZeekFlowRecord r3 = r1;
-    r3.ts = 102.5; // cutoff = 100.5，应准确淘汰 ts=100.0（以及已淘汰的 ts=98.0），仅保留 101.5 与 102.5
+    r3.ts = 102.5; r3.resp_h = "10.0.0.2"; r3.resp_p = 80; r3.service = "http";
+
+    // 另一目的主机在 101.8（未来），测试 10s 扇出度不被迟到流提前看到
+    nids::ZeekFlowRecord r_other_dst = r1;
+    r_other_dst.ts = 101.8; r_other_dst.resp_h = "10.0.0.9"; r_other_dst.resp_p = 53; r_other_dst.service = "dns";
 
     const auto f1 = ooo_agg.process(r1);
     const auto f2 = ooo_agg.process(r2);
+    const auto f_other = ooo_agg.process(r_other_dst);
     const auto f_late = ooo_agg.process(r_late);
+    const auto f_mid = ooo_agg.process(r_mid);
     const auto f3 = ooo_agg.process(r3);
-    require(std::fabs(f1[69] - 1.0) < 1e-9, "r1 dst_conn_cnt should be 1");
-    require(std::fabs(f2[69] - 2.0) < 1e-9, "r2 dst_conn_cnt should be 2");
-    require(f_late[69] >= 1.0, "late record should still produce valid >=1 count");
-    require(std::fabs(f3[69] - 2.0) < 1e-9,
-            "Out-of-order late record must NOT block eviction of ts=100.0; r3 should see only r2+r3 (2)");
+
+    require(std::fabs(f1[69] - 1.0) < 1e-9, "r1 2s dst_conn_cnt should be 1");
+    require(std::fabs(f2[69] - 2.0) < 1e-9, "r2 2s dst_conn_cnt should be 2");
+    require(std::fabs(f_other[69] - 1.0) < 1e-9, "r_other_dst 2s dst_conn_cnt should be 1");
+
+    // 精确断言：r_late(98.0) 不得看到任何 100.0/101.5/101.8 未来事件
+    require(std::fabs(f_late[69] - 1.0) < 1e-9, "late record ts=98.0 must have exact 2s dst_conn_cnt == 1");
+    require(std::fabs(f_late[72] - 1.0) < 1e-9, "late record ts=98.0 must have exact 2s src_conn_cnt == 1");
+    require(std::fabs(f_late[74] - 1.0) < 1e-9, "late record ts=98.0 must have exact win100 same_srv_rate == 1.0");
+    const double expected_late_fanout = std::log1p(1.0) + std::log1p(1.0);
+    require(std::fabs(f_late[75] - expected_late_fanout) < 1e-9,
+            "late record ts=98.0 10s fanout must only see itself (out=1, in=1)");
+
+    // 精确断言：r_mid(100.5) 仅看到 r1(100.0) + 自身(100.5)，不看到 r2(101.5) 和 r_other_dst(101.8)
+    require(std::fabs(f_mid[69] - 2.0) < 1e-9, "mildly late ts=100.5 must have exact 2s dst_conn_cnt == 2");
+    require(std::fabs(f_mid[72] - 2.0) < 1e-9, "mildly late ts=100.5 must have exact 2s src_conn_cnt == 2");
+    require(std::fabs(f_mid[73] - 1.0) < 1e-9, "mildly late ts=100.5 sees 2 unique dports (80, 8080) / 2 == 1.0");
+    // 100 流窗中 ev.ts <= 100.5 且 dst==10.0.0.2 的有 r_late(98.0,http), r1(100.0,http), r_mid(100.5,http) -> 全为 http (1.0)，不看 r2(ssl)
+    require(std::fabs(f_mid[74] - 1.0) < 1e-9,
+            "mildly late ts=100.5 win100 same_srv_rate must ignore future ssl flow r2(101.5)");
+    // 10s 扇出度中 ev.ts <= 100.5 的全指向 10.0.0.2，不得看到 101.8 的 10.0.0.9 -> out=1, in=1
+    require(std::fabs(f_mid[75] - expected_late_fanout) < 1e-9,
+            "mildly late ts=100.5 10s fanout must not see future dst 10.0.0.9 at ts=101.8");
+
+    // 顺序流 r3(102.5) 淘汰 r1(100.0) 后，2s 内保留 r_mid(100.5) + r2(101.5) + r3(102.5) = 3（不含已淘汰的 r1 与未入短窗的 r_late）
+    require(std::fabs(f3[69] - 3.0) < 1e-9,
+            "Out-of-order late record must NOT block eviction of ts=100.0; r3 should see r_mid+r2+r3 (3)");
+    // r3(102.5) 10s 内可见 10.0.0.2 和 10.0.0.9 -> out=2, in=1
+    const double expected_r3_fanout = std::log1p(2.0) + std::log1p(1.0);
+    require(std::fabs(f3[75] - expected_r3_fanout) < 1e-9,
+            "r3 10s fanout should reflect out=2 (10.0.0.2, 10.0.0.9) and in=1");
 
     std::cout << "[PASS] test_zeek_parser_and_v2_inductive_graph_aggregator\n";
 }

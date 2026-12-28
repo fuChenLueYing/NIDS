@@ -102,25 +102,44 @@ def test_zeek_extractor_cpp_python_parity(tmp_path: Path) -> None:
 
 
 def test_zeek_out_of_order_and_boundary_cpp_python_parity(tmp_path: Path) -> None:
-    """验证乱序时间戳、相同时间戳与窗口边界下 Python 与 C++20 最小堆聚合器逐位一致。"""
+    """验证乱序时间戳、迟到记录（2s/10s/100流无未来泄漏）与窗口边界下 Python/C++20 逐位一致。"""
     import json
+    import math
 
     records = [
         {"ts": 100.0, "uid": "a1", "orig_h": "10.0.0.1", "orig_p": 50001, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
-        {"ts": 100.0, "uid": "a2", "orig_h": "10.0.0.1", "orig_p": 50002, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
-        {"ts": 101.5, "uid": "a3", "orig_h": "10.0.0.1", "orig_p": 50003, "resp_h": "10.0.0.2", "resp_p": 443, "proto": "tcp", "service": "ssl", "conn_state": "SF", "history": "ShADadFf", "duration": 0.2, "orig_bytes": 150, "resp_bytes": 300, "orig_pkts": 3, "resp_pkts": 3},
+        {"ts": 101.5, "uid": "a2", "orig_h": "10.0.0.1", "orig_p": 50002, "resp_h": "10.0.0.2", "resp_p": 443, "proto": "tcp", "service": "ssl", "conn_state": "SF", "history": "ShADadFf", "duration": 0.2, "orig_bytes": 150, "resp_bytes": 300, "orig_pkts": 3, "resp_pkts": 3},
+        {"ts": 101.8, "uid": "a_other", "orig_h": "10.0.0.1", "orig_p": 50003, "resp_h": "10.0.0.9", "resp_p": 53, "proto": "udp", "service": "dns", "conn_state": "SF", "history": "Dd", "duration": 0.05, "orig_bytes": 60, "resp_bytes": 120, "orig_pkts": 1, "resp_pkts": 1},
+        # 过期迟到记录 (98.0 < 101.8 - 2.0)：自身 [96, 98] 仅含自己，不得看到 100.0/101.5/101.8
         {"ts": 98.0, "uid": "late", "orig_h": "10.0.0.1", "orig_p": 50004, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 3.5, "orig_bytes": 400, "resp_bytes": 500, "orig_pkts": 4, "resp_pkts": 4},
-        {"ts": 102.5, "uid": "a4", "orig_h": "10.0.0.1", "orig_p": 50005, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
+        # 轻度迟到记录 (100.5 在 2s 窗内)：自身 [98.5, 100.5] 仅看 a1(100.0) + 自身(100.5)，不得看到 a2(101.5) 与 a_other(101.8)
+        {"ts": 100.5, "uid": "mid", "orig_h": "10.0.0.1", "orig_p": 50005, "resp_h": "10.0.0.2", "resp_p": 8080, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.3, "orig_bytes": 120, "resp_bytes": 240, "orig_pkts": 2, "resp_pkts": 2},
+        # 顺序流 (102.5)：cutoff = 100.5 淘汰 a1(100.0)，保留 mid(100.5) + a2(101.5) + a4(102.5) = 3
+        {"ts": 102.5, "uid": "a4", "orig_h": "10.0.0.1", "orig_p": 50006, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
     ]
     jsonl_path = tmp_path / "ooo.jsonl"
     jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
 
     py_feats, _ = ZeekStreamExtractor().extract_jsonl_file(jsonl_path)
-    # ts=100.0(2条) 应在 ts=102.5 (cutoff=100.5) 被准确淘汰，仅余 ts=101.5 与 ts=102.5 共 2 条
-    assert py_feats[0, 69] == 1.0
-    assert py_feats[1, 69] == 2.0
-    assert py_feats[2, 69] == 3.0
+    expected_self_fanout = math.log1p(1.0) + math.log1p(1.0)
+    expected_two_dst_fanout = math.log1p(2.0) + math.log1p(1.0)
+
+    # 精确断言：过期迟到记录 ts=98.0 不包含任何未来事件
+    assert py_feats[3, 69] == 1.0
+    assert py_feats[3, 72] == 1.0
+    assert py_feats[3, 74] == 1.0
+    assert np.isclose(py_feats[3, 75], expected_self_fanout)
+
+    # 精确断言：轻度迟到记录 ts=100.5 仅看到 a1(100.0) + 自身(100.5)，忽略 101.5/101.8
     assert py_feats[4, 69] == 2.0
+    assert py_feats[4, 72] == 2.0
+    assert py_feats[4, 73] == 1.0
+    assert py_feats[4, 74] == 1.0
+    assert np.isclose(py_feats[4, 75], expected_self_fanout)
+
+    # 精确断言：a4(102.5) 准确淘汰 100.0，2s 窗余 mid+a2+a4=3，10s 扇出度包含 10.0.0.2 与 10.0.0.9
+    assert py_feats[5, 69] == 3.0
+    assert np.isclose(py_feats[5, 75], expected_two_dst_fanout)
 
     cpp_bin = find_cpp_core_binary()
     if cpp_bin is not None:

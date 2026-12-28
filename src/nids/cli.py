@@ -208,7 +208,7 @@ def benchmark(
     data_dir: str = typer.Option(..., help="包含三大原始数据集子目录的根目录路径"),
     config_path: str = typer.Option("configs/default.yaml", help="YAML 配置文件路径"),
     output_json: str = typer.Option(
-        "artifacts/benchmark_results_v2.json", help="同源对比基准 JSON 输出路径"
+        "artifacts/benchmark_results_v2.json", help="对比基准 JSON 输出路径"
     ),
     checkpoints_root: str = typer.Option("artifacts/checkpoints", help="模型检查点保存根目录"),
     cache_dir: str | None = typer.Option(None, help="可选临时压缩 NPZ 缓存目录"),
@@ -216,19 +216,29 @@ def benchmark(
         "sample",
         help="数据集读取模式: sample (默认配额抽样子集，可在单机数十分钟内完成) | full (无配额全量读取，耗时与内存占用显著提高)",
     ),
-    skip_v1: bool = typer.Option(False, help="若设置则仅运行 v2.0 基准，跳过同源 v1.0 复跑"),
+    eval_only: bool = typer.Option(
+        False,
+        "--eval-only",
+        help="仅加载 checkpoints_root 下已有完整检查点执行纯推理复评与压测，不重新训练也不覆盖权重",
+    ),
+    skip_v1: bool = typer.Option(False, help="若设置则仅运行 v2.0 基准，跳过 v1.0 复跑"),
 ) -> None:
-    """运行同源测试集 v1.0 vs v2.0 基准、Full/Early-Exit 双路径 Conformal 审计与压测。"""
+    """运行三库基准、Full/Early-Exit 双路径 Conformal 审计与压测（支持 --eval-only 纯推理复现）。"""
     cfg = load_config(config_path)
-    run_full_benchmark_suite(
-        data_dir=data_dir,
-        cfg=cfg,
-        output_json=output_json,
-        checkpoints_root=checkpoints_root,
-        cache_dir=cache_dir,
-        run_v1_baseline=not skip_v1,
-        sampling_mode=mode,
-    )
+    try:
+        run_full_benchmark_suite(
+            data_dir=data_dir,
+            cfg=cfg,
+            output_json=output_json,
+            checkpoints_root=checkpoints_root,
+            cache_dir=cache_dir,
+            run_v1_baseline=not skip_v1,
+            sampling_mode=mode,
+            eval_only=eval_only,
+        )
+    except FileNotFoundError as exc:
+        console.print(f"[bold red][BENCHMARK ERROR] {exc}[/bold red]")
+        raise typer.Exit(code=2) from exc
     console.print(f"[bold green]完整基准与压测结果已写入: {output_json}[/bold green]")
 
 

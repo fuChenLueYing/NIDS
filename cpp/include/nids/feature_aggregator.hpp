@@ -77,6 +77,11 @@ private:
         }
     };
 
+    template <typename T, typename Cmp>
+    struct InspectableMinHeap : std::priority_queue<T, std::vector<T>, Cmp> {
+        const std::vector<T>& container() const { return this->c; }
+    };
+
     struct DstWindowCounter {
         int conn_cnt = 0;
         int syn_err_cnt = 0;
@@ -107,18 +112,23 @@ private:
     bool has_watermark_ = false;
     double watermark_ts_ = 0.0;
 
-    // 2s 短窗口（最小堆按事件时间有序淘汰，兼容乱序到达）
-    std::priority_queue<WindowEvent, std::vector<WindowEvent>, WindowEventLater> time_window_;
+    // 2s 短窗口（最小堆按事件时间有序淘汰，迟到记录按自身 [t-W, t] 严格因果计算，不看相对未来事件）
+    InspectableMinHeap<WindowEvent, WindowEventLater> time_window_;
     std::unordered_map<std::string, DstWindowCounter> dst_stats_;
     std::unordered_map<std::string, SrcWindowCounter> src_stats_;
 
     // 10s 长窗口主机连接扇出度（出度/入度计数，不暴露 IP 身份给模型）
-    std::priority_queue<LongGraphEvent, std::vector<LongGraphEvent>, LongGraphEventLater> long_window_;
+    InspectableMinHeap<LongGraphEvent, LongGraphEventLater> long_window_;
     std::unordered_map<std::string, std::unordered_map<std::string, int>> src_long_dsts_;
     std::unordered_map<std::string, std::unordered_map<std::string, int>> dst_long_srcs_;
 
-    // 最近 N 条连接环形窗
-    std::deque<std::pair<std::string, std::string>> recent_conns_;
+    // 最近 N 条连接环形窗（携带事件时间戳以支持乱序记录的严格因果过滤）
+    struct RecentConnEvent {
+        double ts = 0.0;
+        std::string resp_h;
+        std::string service;
+    };
+    std::deque<RecentConnEvent> recent_conns_;
     std::unordered_map<std::string, HostRecentCounter> recent_host_stats_;
 };
 

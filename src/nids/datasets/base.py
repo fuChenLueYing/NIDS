@@ -9,12 +9,12 @@ from typing import Literal
 
 import numpy as np
 
-from nids.features.schema import CANONICAL_CLASSES, CANONICAL_FEATURES
+from nids.features.schema import CANONICAL_CLASSES, CANONICAL_FEATURE_DIM, CANONICAL_FEATURES
 
 
 @dataclass
 class DatasetBundle:
-    """标准化训练/测试数据集容器。"""
+    """标准化训练/测试数据集容器（支持原生 NaN 缺失值语义）。"""
 
     x_train: np.ndarray
     y_train: np.ndarray
@@ -54,14 +54,16 @@ def combine_canonical_bundles(
     bundles: list[DatasetBundle],
     seed: int = 42,
 ) -> DatasetBundle:
-    """将多个映射至 52 维规范特征空间的异构数据集融合为统一联合训练集与测试集。"""
+    """将多个映射至 76 维零碰撞规范特征空间的异构数据集融合为统一联合训练集与测试集。"""
     if not bundles:
         raise ValueError("combine_canonical_bundles 至少需要一个 DatasetBundle")
 
     ref_features = list(CANONICAL_FEATURES)
     for b in bundles:
         if b.feature_names != ref_features:
-            raise ValueError(f"数据集 {b.dataset_name} 未使用 52 维 canonical 特征空间，无法直接联合")
+            raise ValueError(
+                f"数据集 {b.dataset_name} 未使用 {CANONICAL_FEATURE_DIM} 维 canonical 特征空间，无法直接联合"
+            )
 
     rng = np.random.default_rng(seed)
     x_train = np.vstack([b.x_train for b in bundles]).astype(np.float32, copy=False)

@@ -3,6 +3,7 @@
 #include "nids/json_reader.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -15,14 +16,14 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "NIDS v1.0 C++20 Core Engine (nids-core)\n"
+        << "NIDS v2.0 C++20 Core Engine (nids-core)\n"
         << "用法:\n"
         << "  nids-core afcm-fit --input <data.csv> --output <afcm.json> "
            "[--clusters 8] [--fuzziness 1.8] [--max-iter 150] [--epsilon 1e-5] "
            "[--beta-strategy median|variance] [--seed 42] [--header]\n"
         << "  nids-core afcm-predict --model <afcm.json> --input <data.csv> --output <u.csv> [--header]\n"
         << "  nids-core aggregate-zeek --input <zeek.jsonl> --output <features.csv>\n"
-        << "  nids-core benchmark [--samples 50000] [--dims 52] [--clusters 8]\n";
+        << "  nids-core benchmark [--samples 50000] [--dims 76] [--clusters 8]\n";
 }
 
 std::unordered_map<std::string, std::string> parse_args(int argc, char** argv, int start_idx) {
@@ -122,14 +123,19 @@ int cmd_aggregate_zeek(const std::unordered_map<std::string, std::string>& args)
     std::size_t parsed = 0;
 
     const auto t0 = std::chrono::steady_clock::now();
-    ofs << std::setprecision(8);
+    ofs << std::setprecision(12);
     while (std::getline(ifs, line)) {
         if (!nids::parse_zeek_json_line(line, rec)) {
             continue;
         }
         const auto feats = aggregator.process(rec);
         for (std::size_t i = 0; i < nids::kCanonicalFeatureDim; ++i) {
-            ofs << feats[i] << (i + 1 < nids::kCanonicalFeatureDim ? "," : "\n");
+            if (std::isnan(feats[i])) {
+                ofs << "nan";
+            } else {
+                ofs << feats[i];
+            }
+            ofs << (i + 1 < nids::kCanonicalFeatureDim ? "," : "\n");
         }
         ++parsed;
     }
@@ -143,7 +149,7 @@ int cmd_aggregate_zeek(const std::unordered_map<std::string, std::string>& args)
 
 int cmd_benchmark(const std::unordered_map<std::string, std::string>& args) {
     const std::size_t samples = args.count("--samples") ? std::stoul(args.at("--samples")) : 20000;
-    const std::size_t dims = args.count("--dims") ? std::stoul(args.at("--dims")) : 52;
+    const std::size_t dims = args.count("--dims") ? std::stoul(args.at("--dims")) : nids::kCanonicalFeatureDim;
     const std::size_t clusters = args.count("--clusters") ? std::stoul(args.at("--clusters")) : 8;
 
     std::mt19937_64 rng(42);

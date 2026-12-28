@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <unordered_map>
 
 namespace nids {
@@ -16,16 +17,29 @@ std::string to_lower_copy(const std::string& s) {
     return out;
 }
 
+inline double sanitize_optional_nonneg(double v) {
+    if (!std::isfinite(v) || v < 0.0) {
+        return kMissingFeature;
+    }
+    return v;
+}
+
 } // namespace
 
 StreamFeatureAggregator::StreamFeatureAggregator(double short_window_sec,
-                                                 std::size_t conn_window_size)
-    : short_window_sec_(short_window_sec), conn_window_size_(conn_window_size) {}
+                                                 std::size_t conn_window_size,
+                                                 double long_window_sec)
+    : short_window_sec_(short_window_sec),
+      conn_window_size_(conn_window_size),
+      long_window_sec_(long_window_sec) {}
 
 void StreamFeatureAggregator::reset() {
     time_window_.clear();
     dst_stats_.clear();
     src_stats_.clear();
+    long_window_.clear();
+    src_long_dsts_.clear();
+    dst_long_srcs_.clear();
     recent_conns_.clear();
     recent_host_stats_.clear();
     total_processed_ = 0;
@@ -48,11 +62,12 @@ int StreamFeatureAggregator::encode_service(const std::string& service) {
         {"smtp", 7},    {"pop3", 8},   {"imap", 9},     {"ntp", 10},   {"snmp", 11},
         {"ldap", 12},   {"smb", 13},   {"dce_rpc", 13}, {"dhcp", 14},  {"rdp", 15},
         {"telnet", 16}, {"irc", 17},   {"mysql", 18},   {"mssql", 19}, {"netbios", 20},
-        {"ssdp", 21},   {"tftp", 22},  {"radius", 23},  {"sip", 24},   {"quic", 25}
+        {"ssdp", 21},   {"tftp", 22},  {"radius", 23},  {"sip", 24},   {"quic", 25},
+        {"doh", 26}
     };
     const std::string key = to_lower_copy(service);
     const auto it = kServiceMap.find(key);
-    return (it != kServiceMap.end()) ? it->second : 26;
+    return (it != kServiceMap.end()) ? it->second : 27;
 }
 
 int StreamFeatureAggregator::encode_conn_state(const std::string& state) {
@@ -64,6 +79,20 @@ int StreamFeatureAggregator::encode_conn_state(const std::string& state) {
     };
     const auto it = kStateMap.find(state);
     return (it != kStateMap.end()) ? it->second : 0;
+}
+
+double StreamFeatureAggregator::hash_to_bucket(const std::string& value) {
+    if (value.empty()) {
+        return kMissingFeature;
+    }
+    constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+    std::uint64_t h = kFnvOffset;
+    for (unsigned char ch : value) {
+        h ^= static_cast<std::uint64_t>(ch);
+        h *= kFnvPrime;
+    }
+    return static_cast<double>(h & 0xFFFFFFULL) / 16777215.0;
 }
 
 bool StreamFeatureAggregator::is_syn_error_state(const std::string& state) {
@@ -108,15 +137,52 @@ void StreamFeatureAggregator::evict_expired(double current_ts) {
     }
 }
 
+void StreamFeatureAggregator::evict_expired_long(double current_ts) {
+    const double cutoff = current_ts - long_window_sec_;
+    while (!long_window_.empty() && long_window_.front().ts < cutoff) {
+        const LongGraphEvent ev = std::move(long_window_.front());
+        long_window_.pop_front();
+
+        auto src_it = src_long_dsts_.find(ev.orig_h);
+        if (src_it != src_long_dsts_.end()) {
+            auto dst_it = src_it->second.find(ev.resp_h);
+            if (dst_it != src_it->second.end()) {
+                dst_it->second -= 1;
+                if (dst_it->second <= 0) {
+                    src_it->second.erase(dst_it);
+                }
+            }
+            if (src_it->second.empty()) {
+                src_long_dsts_.erase(src_it);
+            }
+        }
+
+        auto dst_it = dst_long_srcs_.find(ev.resp_h);
+        if (dst_it != dst_long_srcs_.end()) {
+            auto s_it = dst_it->second.find(ev.orig_h);
+            if (s_it != dst_it->second.end()) {
+                s_it->second -= 1;
+                if (s_it->second <= 0) {
+                    dst_it->second.erase(s_it);
+                }
+            }
+            if (dst_it->second.empty()) {
+                dst_long_srcs_.erase(dst_it);
+            }
+        }
+    }
+}
+
 std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const ZeekFlowRecord& rec) {
-    // 1. 淘汰 2 秒滑动窗过期连接（均摊 O(1)）
+    // 1. 淘汰 2s 短窗与 10s 无身份归纳主机图谱过期连接（均摊 O(1)）
     evict_expired(rec.ts);
+    evict_expired_long(rec.ts);
 
     const bool syn_err = is_syn_error_state(rec.conn_state);
     const bool rej_err = is_rej_error_state(rec.conn_state);
 
-    // 写入 2 秒滑动窗
+    // 写入 2s 滑动窗
     time_window_.push_back(WindowEvent{
         rec.ts, rec.orig_h, rec.resp_h, rec.resp_p, rec.service, syn_err, rej_err
     });
@@ -129,6 +195,11 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     auto& src_counter = src_stats_[rec.orig_h];
     src_counter.conn_cnt += 1;
     src_counter.dport_refcnt[rec.resp_p] += 1;
+
+    // 写入 10s 归纳主机图谱窗口
+    long_window_.push_back(LongGraphEvent{rec.ts, rec.orig_h, rec.resp_h});
+    src_long_dsts_[rec.orig_h][rec.resp_h] += 1;
+    dst_long_srcs_[rec.resp_h][rec.orig_h] += 1;
 
     // 2. 更新最近 100 条连接环形窗（均摊 O(1)）
     if (recent_conns_.size() >= conn_window_size_) {
@@ -156,11 +227,14 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
 
     ++total_processed_;
 
-    // 3. 构造 52 维规范特征向量
+    // 3. 构造 76 维零碰撞规范特征向量
     std::array<double, kCanonicalFeatureDim> f{};
+    f.fill(kMissingFeature);
 
     const double dur = std::max(rec.duration, 0.0);
     const double safe_dur = std::max(dur, 1e-4);
+    const int proto_id = encode_protocol(rec.proto);
+    const int service_id = encode_service(rec.service);
     const double orig_bytes = std::max(rec.orig_bytes, 0.0);
     const double resp_bytes = std::max(rec.resp_bytes, 0.0);
     const double total_bytes = orig_bytes + resp_bytes;
@@ -177,7 +251,7 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const double total_ip_bytes = orig_ip_bytes + resp_ip_bytes;
     const double header_bytes = std::max(total_ip_bytes - total_bytes, 0.0);
 
-    // 解析 Zeek `history` 字符串中的 TCP 标志位计数（大小写分别表示发起方/响应方）
+    // 解析 Zeek `history` 字符串中的 TCP 标志位计数
     double syn_cnt = 0.0, ack_cnt = 0.0, fin_cnt = 0.0, rst_cnt = 0.0, psh_cnt = 0.0, urg_cnt = 0.0;
     for (char ch : rec.history) {
         switch (ch) {
@@ -191,7 +265,7 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
         }
     }
 
-    // 优先采用本地 O(1) 滑动窗统计，若 Zeek 侧传入更丰富的实时窗统计则取最大值融合
+    // 融合本地 O(1) 滑动窗与 Zeek 侧传入统计
     const double win2s_dst_cnt =
         static_cast<double>(std::max(dst_counter.conn_cnt, rec.win2s_dst_conn_cnt));
     const double win2s_dst_syn_cnt =
@@ -203,6 +277,11 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const double win2s_src_uniq_dports = static_cast<double>(
         std::max(static_cast<int>(src_counter.dport_refcnt.size()), rec.win2s_src_uniq_dport_cnt));
 
+    const double win10s_src_out_deg = static_cast<double>(std::max(
+        static_cast<int>(src_long_dsts_[rec.orig_h].size()), rec.win10s_src_uniq_dst_cnt));
+    const double win10s_dst_in_deg = static_cast<double>(std::max(
+        static_cast<int>(dst_long_srcs_[rec.resp_h].size()), rec.win10s_dst_uniq_src_cnt));
+
     const double win100_same_srv_rate =
         recent_host.total > 0
             ? static_cast<double>(recent_host.service_cnt[rec.service]) /
@@ -211,8 +290,8 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
 
     // Group 1: 基础流与传输层特征 (0..11)
     f[0] = dur;
-    f[1] = static_cast<double>(encode_protocol(rec.proto));
-    f[2] = static_cast<double>(encode_service(rec.service));
+    f[1] = static_cast<double>(proto_id);
+    f[2] = static_cast<double>(service_id);
     f[3] = static_cast<double>(encode_conn_state(rec.conn_state));
     f[4] = static_cast<double>(std::clamp(rec.orig_p, 0, 65535)) / 65535.0;
     f[5] = static_cast<double>(std::clamp(rec.resp_p, 0, 65535)) / 65535.0;
@@ -261,21 +340,48 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     f[38] = syn_cnt / (ack_cnt + 1.0);
     f[39] = rst_cnt / (total_pkts + 1.0);
 
-    // Group 5: L7 应用层深度上下文 (40..45)
+    // Group 5: L7 应用层与现代加密上下文 (40..49)
+    const bool is_quic = rec.quic_present || (service_id == 25) || (proto_id == 2 && rec.resp_p == 443);
     f[40] = rec.tls_present ? 1.0 : 0.0;
     f[41] = std::max(rec.tls_sni_entropy, 0.0);
     f[42] = rec.dns_present ? 1.0 : 0.0;
     f[43] = std::max(rec.dns_query_entropy, 0.0);
     f[44] = rec.http_present ? 1.0 : 0.0;
     f[45] = std::max(rec.http_uri_entropy, 0.0) + (rec.http_suspicious_uri ? 2.5 : 0.0);
+    f[46] = is_quic ? 1.0 : 0.0;
+    f[47] = rec.doh_suspect ? 1.0 : 0.0;
+    f[48] = hash_to_bucket(rec.ja4);
+    f[49] = hash_to_bucket(rec.ja4s);
 
-    // Group 6: 实时滑动时间窗 & 主机行为图谱特征 (46..51)
-    f[46] = win2s_dst_cnt;
-    f[47] = win2s_dst_cnt > 0.0 ? (win2s_dst_syn_cnt / win2s_dst_cnt) : 0.0;
-    f[48] = win2s_dst_cnt > 0.0 ? (win2s_dst_rej_cnt / win2s_dst_cnt) : 0.0;
-    f[49] = win2s_src_cnt;
-    f[50] = win2s_src_cnt > 0.0 ? (win2s_src_uniq_dports / win2s_src_cnt) : 0.0;
-    f[51] = win100_same_srv_rate;
+    // Group 6: 精细包长分布、IAT 动力学、TCP 窗口/RTT/TTL 与活跃度特征 (50..68)
+    f[50] = sanitize_optional_nonneg(rec.pkt_len_max);
+    f[51] = sanitize_optional_nonneg(rec.pkt_len_min);
+    f[52] = sanitize_optional_nonneg(rec.pkt_len_std);
+    f[53] = sanitize_optional_nonneg(rec.fwd_pkt_len_max);
+    f[54] = sanitize_optional_nonneg(rec.fwd_pkt_len_std);
+    f[55] = sanitize_optional_nonneg(rec.bwd_pkt_len_std);
+    f[56] = sanitize_optional_nonneg(rec.iat_std_ms);
+    f[57] = sanitize_optional_nonneg(rec.iat_max_ms);
+    f[58] = sanitize_optional_nonneg(rec.iat_min_ms);
+    f[59] = sanitize_optional_nonneg(rec.orig_ttl);
+    f[60] = sanitize_optional_nonneg(rec.resp_ttl);
+    f[61] = sanitize_optional_nonneg(rec.tcp_rtt_ms);
+    f[62] = sanitize_optional_nonneg(rec.tcp_synack_ms);
+    f[63] = sanitize_optional_nonneg(rec.init_fwd_win_bytes);
+    f[64] = sanitize_optional_nonneg(rec.init_bwd_win_bytes);
+    f[65] = sanitize_optional_nonneg(rec.fwd_seg_size_min);
+    f[66] = sanitize_optional_nonneg(rec.active_mean_ms);
+    f[67] = sanitize_optional_nonneg(rec.idle_mean_ms);
+    f[68] = sanitize_optional_nonneg(rec.ct_state_ttl);
+
+    // Group 7: 实时滑动时间窗与无身份归纳主机图谱特征 (69..75)
+    f[69] = win2s_dst_cnt;
+    f[70] = win2s_dst_cnt > 0.0 ? (win2s_dst_syn_cnt / win2s_dst_cnt) : 0.0;
+    f[71] = win2s_dst_cnt > 0.0 ? (win2s_dst_rej_cnt / win2s_dst_cnt) : 0.0;
+    f[72] = win2s_src_cnt;
+    f[73] = win2s_src_cnt > 0.0 ? (win2s_src_uniq_dports / win2s_src_cnt) : 0.0;
+    f[74] = win100_same_srv_rate;
+    f[75] = std::log1p(win10s_src_out_deg) + std::log1p(win10s_dst_in_deg);
 
     return f;
 }

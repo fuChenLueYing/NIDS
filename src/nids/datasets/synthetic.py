@@ -1,4 +1,4 @@
-"""高仿真多攻击 Zeek JSONL 与 52 维流数据生成器（用于 CI 单元测试与实时看板演示）。"""
+"""高仿真多攻击 Zeek JSONL 与 76 维流数据生成器 (v2.0，覆盖 TLS 1.3 JA4/JA4S、QUIC、DoH 与 TCP RTT)。"""
 
 from __future__ import annotations
 
@@ -13,13 +13,23 @@ from nids.datasets.base import DatasetBundle
 from nids.features.schema import CANONICAL_CLASSES, CANONICAL_FEATURES, CLASS_TO_ID
 from nids.features.zeek_extractor import ZeekStreamExtractor
 
+_BENIGN_JA4_POOL = (
+    "t13d1516_8daaf6152771",
+    "t13d1517_8daaf6152771",
+    "q13d0312_55b375c5d22e",
+)
+_BOT_JA4_POOL = (
+    "t12i0806_9e10692f1b7f",
+    "t13i0405_1a2b3c4d5e6f",
+)
+
 
 def generate_zeek_records(
     num_records: int = 1200,
     seed: int = 42,
     start_ts: float = 1766650000.0,
 ) -> tuple[list[dict[str, Any]], np.ndarray]:
-    """生成覆盖多种现代攻击（正常/DDoS/扫描/WebAttack/暴力破解/漏洞利用/僵尸网络）的仿真 Zeek JSON 记录。"""
+    """生成覆盖多种现代攻击（正常/DDoS/扫描/WebAttack/暴力破解/漏洞利用/僵尸网络/模糊测试）的仿真 Zeek JSON 记录。"""
     rng = np.random.default_rng(seed)
     records: list[dict[str, Any]] = []
     labels: list[int] = []
@@ -44,10 +54,12 @@ def generate_zeek_records(
 
         if cls_name == "Benign":
             ts += float(rng.uniform(0.05, 0.45))
-            svc = str(rng.choice(["ssl", "http", "dns", "ssh"], p=[0.45, 0.25, 0.2, 0.1]))
-            dport = {"ssl": 443, "http": 80, "dns": 53, "ssh": 22}[svc]
-            proto = "udp" if svc == "dns" else "tcp"
-            rec = {
+            svc = str(rng.choice(["ssl", "quic", "http", "dns", "ssh"], p=[0.35, 0.15, 0.20, 0.20, 0.10]))
+            dport = {"ssl": 443, "quic": 443, "http": 80, "dns": 53, "ssh": 22}[svc]
+            proto = "udp" if svc in ("dns", "quic") else "tcp"
+            is_tls = svc == "ssl"
+            is_quic = svc == "quic"
+            rec: dict[str, Any] = {
                 "ts": round(ts, 4),
                 "uid": f"Cbenign{idx:06d}",
                 "orig_h": f"10.0.1.{int(rng.integers(10, 80))}",
@@ -65,13 +77,23 @@ def generate_zeek_records(
                 "resp_pkts": int(rng.integers(4, 35)),
                 "local_orig": True,
                 "local_resp": True,
-                "tls_present": svc == "ssl",
-                "tls_sni_entropy": round(float(rng.uniform(2.3, 3.4)), 3) if svc == "ssl" else 0.0,
+                "tls_present": is_tls,
+                "tls_sni_entropy": round(float(rng.uniform(2.3, 3.4)), 3) if is_tls else 0.0,
+                "quic_present": is_quic,
+                "doh_suspect": False,
+                "ja4": str(rng.choice(_BENIGN_JA4_POOL)) if (is_tls or is_quic) else "",
+                "ja4s": "t13_1301" if is_tls else "",
                 "dns_present": svc == "dns",
                 "dns_query_entropy": round(float(rng.uniform(2.0, 3.1)), 3) if svc == "dns" else 0.0,
                 "http_present": svc == "http",
                 "http_uri_entropy": round(float(rng.uniform(1.8, 3.0)), 3) if svc == "http" else 0.0,
                 "http_suspicious_uri": False,
+                "orig_ttl": 64,
+                "resp_ttl": 64,
+                "tcp_rtt_ms": round(float(rng.uniform(2.0, 25.0)), 2) if proto == "tcp" else -1.0,
+                "tcp_synack_ms": round(float(rng.uniform(1.0, 12.0)), 2) if proto == "tcp" else -1.0,
+                "init_fwd_win_bytes": 65535 if proto == "tcp" else -1,
+                "init_bwd_win_bytes": 65535 if proto == "tcp" else -1,
             }
         elif cls_name == "DoS_DDoS":
             ts += float(rng.uniform(0.0005, 0.006))
@@ -94,6 +116,7 @@ def generate_zeek_records(
                 "resp_pkts": 0 if is_syn else int(rng.integers(1, 4)),
                 "dns_present": not is_syn,
                 "dns_query_entropy": round(float(rng.uniform(1.0, 2.2)), 3) if not is_syn else 0.0,
+                "orig_ttl": int(rng.choice([128, 254, 255])),
             }
         elif cls_name == "Reconnaissance":
             ts += float(rng.uniform(0.002, 0.02))
@@ -113,6 +136,8 @@ def generate_zeek_records(
                 "resp_bytes": 0,
                 "orig_pkts": 1,
                 "resp_pkts": int(rng.choice([0, 1])),
+                "orig_ttl": 48,
+                "init_fwd_win_bytes": 1024,
             }
         elif cls_name == "WebAttack":
             ts += float(rng.uniform(0.02, 0.15))
@@ -135,6 +160,8 @@ def generate_zeek_records(
                 "http_present": True,
                 "http_uri_entropy": round(float(rng.uniform(4.2, 5.6)), 3),
                 "http_suspicious_uri": True,
+                "tcp_rtt_ms": round(float(rng.uniform(35.0, 95.0)), 2),
+                "orig_ttl": 54,
             }
         elif cls_name == "BruteForce":
             ts += float(rng.uniform(0.01, 0.06))
@@ -154,6 +181,8 @@ def generate_zeek_records(
                 "resp_bytes": int(rng.integers(1800, 3600)),
                 "orig_pkts": int(rng.integers(12, 24)),
                 "resp_pkts": int(rng.integers(12, 24)),
+                "tcp_rtt_ms": round(float(rng.uniform(40.0, 120.0)), 2),
+                "orig_ttl": 52,
             }
         elif cls_name == "Exploits":
             ts += float(rng.uniform(0.05, 0.25))
@@ -174,6 +203,8 @@ def generate_zeek_records(
                 "orig_pkts": int(rng.integers(20, 80)),
                 "resp_pkts": int(rng.integers(3, 12)),
                 "missed_bytes": int(rng.integers(256, 4096)),
+                "tcp_rtt_ms": round(float(rng.uniform(80.0, 240.0)), 2),
+                "orig_ttl": 254,
             }
         elif cls_name == "Malware_Bot":
             ts += float(rng.uniform(0.1, 0.4))
@@ -197,6 +228,10 @@ def generate_zeek_records(
                 "local_resp": False,
                 "tls_present": True,
                 "tls_sni_entropy": round(float(rng.uniform(4.4, 5.5)), 3),
+                "doh_suspect": bool(rng.random() < 0.35),
+                "ja4": str(rng.choice(_BOT_JA4_POOL)),
+                "ja4s": "t12_c02f",
+                "tcp_rtt_ms": round(float(rng.uniform(110.0, 320.0)), 2),
             }
         else:  # Fuzzers
             ts += float(rng.uniform(0.005, 0.04))
@@ -216,6 +251,7 @@ def generate_zeek_records(
                 "resp_bytes": int(rng.integers(0, 400)),
                 "orig_pkts": int(rng.integers(8, 30)),
                 "resp_pkts": int(rng.integers(1, 5)),
+                "orig_ttl": 254,
             }
 
         records.append(rec)
@@ -235,7 +271,7 @@ def write_sample_zeek_jsonl(path: str | Path, num_records: int = 500, seed: int 
 
 
 def build_synthetic_bundle(num_records: int = 3000, seed: int = 42) -> DatasetBundle:
-    """通过 ZeekStreamExtractor 构建完整的 52 维仿真训练/测试集（用于快速单元测试）。"""
+    """通过 ZeekStreamExtractor 构建完整的 76 维仿真训练/测试集（用于快速单元测试）。"""
     records, labels = generate_zeek_records(num_records=num_records, seed=seed)
     extractor = ZeekStreamExtractor()
     feats = np.vstack([extractor.extract_record(r)[0] for r in records]).astype(np.float32)
@@ -252,5 +288,7 @@ def build_synthetic_bundle(num_records: int = 3000, seed: int = 42) -> DatasetBu
         feature_names=list(CANONICAL_FEATURES),
         class_names=list(CANONICAL_CLASSES),
         dataset_name="synthetic_zeek",
-        raw_label_counts={CANONICAL_CLASSES[int(u)]: int(c) for u, c in zip(uniq, counts, strict=True)},
+        raw_label_counts={
+            CANONICAL_CLASSES[int(u)]: int(c) for u, c in zip(uniq, counts, strict=True)
+        },
     )

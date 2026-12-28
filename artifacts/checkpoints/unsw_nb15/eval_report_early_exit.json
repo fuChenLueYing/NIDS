@@ -1,0 +1,157 @@
+{
+  "model_name": "NIDS v2.0 Deep-DFC Hybrid Cascade (Early-Exit)",
+  "dataset_name": "unsw_nb15_canonical",
+  "num_samples": 82332,
+  "accuracy": 0.758952,
+  "macro_f1": 0.526396,
+  "weighted_f1": 0.784073,
+  "binary_detection_rate": 0.981161,
+  "binary_false_positive_rate": 0.263568,
+  "binary_f1": 0.893473,
+  "binary_roc_auc": 0.982382,
+  "binary_pr_auc": 0.987136,
+  "inference_latency_ms_per_1k": 127.9963,
+  "throughput_flows_per_sec": 7812.73,
+  "active_classes": [
+    "Benign",
+    "DoS_DDoS",
+    "Reconnaissance",
+    "Exploits",
+    "Fuzzers",
+    "Malware_Bot",
+    "Generic",
+    "Analysis_Other"
+  ],
+  "per_class": {
+    "Benign": {
+      "precision": 0.9696,
+      "recall": 0.7364,
+      "f1": 0.8371,
+      "support": 37000
+    },
+    "DoS_DDoS": {
+      "precision": 0.3267,
+      "recall": 0.2803,
+      "f1": 0.3017,
+      "support": 4089
+    },
+    "Reconnaissance": {
+      "precision": 0.9285,
+      "recall": 0.8101,
+      "f1": 0.8653,
+      "support": 3496
+    },
+    "Exploits": {
+      "precision": 0.6496,
+      "recall": 0.7825,
+      "f1": 0.7099,
+      "support": 11510
+    },
+    "Fuzzers": {
+      "precision": 0.3104,
+      "recall": 0.6269,
+      "f1": 0.4152,
+      "support": 6062
+    },
+    "Malware_Bot": {
+      "precision": 0.0574,
+      "recall": 0.2105,
+      "f1": 0.0903,
+      "support": 627
+    },
+    "Generic": {
+      "precision": 0.9984,
+      "recall": 0.9705,
+      "f1": 0.9843,
+      "support": 18871
+    },
+    "Analysis_Other": {
+      "precision": 0.0065,
+      "recall": 0.0089,
+      "f1": 0.0075,
+      "support": 677
+    }
+  },
+  "confusion_matrix": [
+    [
+      27248,
+      35,
+      9,
+      876,
+      8032,
+      1,
+      6,
+      793
+    ],
+    [
+      25,
+      1146,
+      25,
+      1916,
+      76,
+      858,
+      4,
+      39
+    ],
+    [
+      20,
+      75,
+      2832,
+      448,
+      14,
+      101,
+      1,
+      5
+    ],
+    [
+      141,
+      1041,
+      177,
+      9007,
+      231,
+      844,
+      13,
+      56
+    ],
+    [
+      651,
+      597,
+      7,
+      743,
+      3800,
+      243,
+      5,
+      16
+    ],
+    [
+      1,
+      272,
+      0,
+      207,
+      8,
+      132,
+      1,
+      6
+    ],
+    [
+      14,
+      44,
+      0,
+      410,
+      82,
+      6,
+      18315,
+      0
+    ],
+    [
+      2,
+      298,
+      0,
+      258,
+      0,
+      113,
+      0,
+      6
+    ]
+  ]
+}

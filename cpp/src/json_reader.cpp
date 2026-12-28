@@ -1,6 +1,7 @@
 #include "nids/json_reader.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -134,6 +135,7 @@ bool parse_zeek_json_line(const std::string& line, ZeekFlowRecord& rec) {
     read_json_bool(line, "local_orig", rec.local_orig);
     read_json_bool(line, "local_resp", rec.local_resp);
 
+    // L7 与现代加密字段
     read_json_bool(line, "tls_present", rec.tls_present);
     read_json_double(line, "tls_sni_entropy", rec.tls_sni_entropy);
     read_json_bool(line, "dns_present", rec.dns_present);
@@ -141,12 +143,44 @@ bool parse_zeek_json_line(const std::string& line, ZeekFlowRecord& rec) {
     read_json_bool(line, "http_present", rec.http_present);
     read_json_double(line, "http_uri_entropy", rec.http_uri_entropy);
     read_json_bool(line, "http_suspicious_uri", rec.http_suspicious_uri);
+    read_json_bool(line, "quic_present", rec.quic_present);
+    read_json_bool(line, "doh_suspect", rec.doh_suspect);
+    read_json_string(line, "ja4", rec.ja4);
+    read_json_string(line, "ja4s", rec.ja4s);
 
+    // 可选深层包长/IAT/TTL/TCP 握手遥测字段
+    read_json_double(line, "pkt_len_max", rec.pkt_len_max);
+    read_json_double(line, "pkt_len_min", rec.pkt_len_min);
+    read_json_double(line, "pkt_len_std", rec.pkt_len_std);
+    read_json_double(line, "fwd_pkt_len_max", rec.fwd_pkt_len_max);
+    read_json_double(line, "fwd_pkt_len_std", rec.fwd_pkt_len_std);
+    read_json_double(line, "bwd_pkt_len_std", rec.bwd_pkt_len_std);
+    read_json_double(line, "iat_std_ms", rec.iat_std_ms);
+    read_json_double(line, "iat_max_ms", rec.iat_max_ms);
+    read_json_double(line, "iat_min_ms", rec.iat_min_ms);
+    if (!read_json_double(line, "orig_ttl", rec.orig_ttl)) {
+        read_json_double(line, "src_ttl", rec.orig_ttl);
+    }
+    if (!read_json_double(line, "resp_ttl", rec.resp_ttl)) {
+        read_json_double(line, "dst_ttl", rec.resp_ttl);
+    }
+    read_json_double(line, "tcp_rtt_ms", rec.tcp_rtt_ms);
+    read_json_double(line, "tcp_synack_ms", rec.tcp_synack_ms);
+    read_json_double(line, "init_fwd_win_bytes", rec.init_fwd_win_bytes);
+    read_json_double(line, "init_bwd_win_bytes", rec.init_bwd_win_bytes);
+    read_json_double(line, "fwd_seg_size_min", rec.fwd_seg_size_min);
+    read_json_double(line, "active_mean_ms", rec.active_mean_ms);
+    read_json_double(line, "idle_mean_ms", rec.idle_mean_ms);
+    read_json_double(line, "ct_state_ttl", rec.ct_state_ttl);
+
+    // 滑动窗与无身份归纳图谱辅助统计
     read_json_int(line, "win2s_dst_conn_cnt", rec.win2s_dst_conn_cnt);
     read_json_int(line, "win2s_dst_syn_err_cnt", rec.win2s_dst_syn_err_cnt);
     read_json_int(line, "win2s_dst_rej_err_cnt", rec.win2s_dst_rej_err_cnt);
     read_json_int(line, "win2s_src_conn_cnt", rec.win2s_src_conn_cnt);
     read_json_int(line, "win2s_src_uniq_dport_cnt", rec.win2s_src_uniq_dport_cnt);
+    read_json_int(line, "win10s_src_uniq_dst_cnt", rec.win10s_src_uniq_dst_cnt);
+    read_json_int(line, "win10s_dst_uniq_src_cnt", rec.win10s_dst_uniq_src_cnt);
 
     return !rec.orig_h.empty() || !rec.resp_h.empty() || rec.ts > 0.0;
 }
@@ -174,7 +208,11 @@ DenseMatrix load_numeric_csv(const std::string& path, bool has_header) {
         std::string cell;
         std::size_t cur_cols = 0;
         while (std::getline(ss, cell, ',')) {
-            flat_data.push_back(std::stod(cell));
+            if (cell == "nan" || cell == "NaN" || cell == "NAN" || cell.empty()) {
+                flat_data.push_back(kMissingFeature);
+            } else {
+                flat_data.push_back(std::stod(cell));
+            }
             ++cur_cols;
         }
         if (rows == 0) {
@@ -205,10 +243,16 @@ void save_numeric_csv(const std::string& path, const DenseMatrix& matrix,
         }
     }
 
-    ofs << std::setprecision(10);
+    ofs << std::setprecision(12);
     for (std::size_t r = 0; r < matrix.rows; ++r) {
         for (std::size_t c = 0; c < matrix.cols; ++c) {
-            ofs << matrix.at(r, c) << (c + 1 < matrix.cols ? "," : "\n");
+            const double val = matrix.at(r, c);
+            if (std::isnan(val)) {
+                ofs << "nan";
+            } else {
+                ofs << val;
+            }
+            ofs << (c + 1 < matrix.cols ? "," : "\n");
         }
     }
 }

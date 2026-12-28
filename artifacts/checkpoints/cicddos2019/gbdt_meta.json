@@ -1,0 +1,8 @@
+{
+  "num_classes": 10,
+  "active_classes": [
+    0,
+    1
+  ],
+  "has_catboost": true
+}

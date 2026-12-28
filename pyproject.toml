@@ -4,21 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modern-nids"
-version = "1.0.0"
-description = "Hybrid AFCM-MoE Network Intrusion Detection System (Zeek + C++20 + PyTorch + ONNX)"
+version = "2.0.0"
+description = "Deep-DFC Hybrid Cascade Network Intrusion Detection System (Zeek 7/8 + C++20 + LightGBM/CatBoost + PLR-TabM + Deep-DFC + Temporal-SSM + Conformal + TreeSHAP)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [
     { name = "NIDS Modernization Team" }
 ]
-keywords = ["nids", "intrusion-detection", "afcm", "mixture-of-experts", "zeek", "pytorch", "onnx", "cybersecurity"]
+keywords = [
+    "nids",
+    "intrusion-detection",
+    "deep-dfc",
+    "fuzzy-prototype",
+    "tabm",
+    "lightgbm",
+    "catboost",
+    "conformal-prediction",
+    "treeshap",
+    "zeek",
+    "ja4",
+    "pytorch",
+    "onnx",
+    "cybersecurity",
+]
 dependencies = [
     "numpy>=1.26,<3.0",
     "pandas>=2.2",
     "pyarrow>=16.0",
     "scikit-learn>=1.5",
     "scipy>=1.13",
+    "lightgbm>=4.5",
+    "catboost>=1.2",
+    "shap>=0.46",
     "pyyaml>=6.0",
     "pydantic>=2.7",
     "typer>=0.12",

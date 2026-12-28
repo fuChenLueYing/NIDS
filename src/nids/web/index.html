@@ -3,12 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NIDS v1.0 · AFCM-MoE 实时威胁感知看板</title>
+  <title>NIDS v2.0 · Deep-DFC Hybrid Cascade 实时威胁感知看板</title>
   <style>
     :root {
-      --bg: #0b1020;
-      --panel: #121a2f;
-      --panel-border: #233052;
+      --bg: #080d1a;
+      --panel: #10182d;
+      --panel-2: #15213d;
+      --panel-border: #233359;
       --text: #e6edf7;
       --muted: #8ea0c0;
       --accent: #38bdf8;
@@ -16,23 +17,24 @@
       --warn: #f59e0b;
       --danger: #ef4444;
       --critical: #ec4899;
+      --purple: #a78bfa;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-      background: radial-gradient(circle at top right, #162344 0%, var(--bg) 55%);
+      background: radial-gradient(circle at top right, #17274d 0%, var(--bg) 55%);
       color: var(--text);
       min-height: 100vh;
-      padding: 20px 24px 36px;
+      padding: 20px 24px 40px;
     }
     header {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--panel-border);
-      margin-bottom: 20px;
+      gap: 14px; padding-bottom: 16px; border-bottom: 1px solid var(--panel-border);
+      margin-bottom: 18px;
     }
-    .brand h1 { font-size: 22px; font-weight: 700; letter-spacing: 0.3px; }
-    .brand p { font-size: 13px; color: var(--muted); margin-top: 4px; }
-    .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .brand h1 { font-size: 21px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand p { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .pill {
       display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
       border-radius: 999px; font-size: 12px; background: rgba(56, 189, 248, 0.12);
@@ -41,59 +43,72 @@
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
     button {
       border: 1px solid var(--panel-border); background: #1a2747; color: var(--text);
-      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+      padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 600;
       transition: all 0.15s ease;
     }
     button:hover { background: #243763; border-color: var(--accent); }
     button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border: none; }
-    button.primary:hover { filter: brightness(1.12); }
+    button.active-ema { background: linear-gradient(135deg, #059669, #10b981); border: none; }
 
     .kpi-grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 14px; margin-bottom: 18px;
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 12px; margin-bottom: 16px;
     }
     .card {
-      background: rgba(18, 26, 47, 0.92); border: 1px solid var(--panel-border);
-      border-radius: 12px; padding: 16px 18px;
+      background: rgba(16, 24, 45, 0.94); border: 1px solid var(--panel-border);
+      border-radius: 12px; padding: 15px 17px;
     }
-    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
-    .kpi-value { font-size: 28px; font-weight: 700; margin-top: 8px; }
-    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .kpi-label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi-value { font-size: 25px; font-weight: 700; margin-top: 7px; }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
 
     .mid-grid {
-      display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-bottom: 18px;
+      display: grid; grid-template-columns: 1.15fr 1fr 0.95fr; gap: 14px; margin-bottom: 16px;
     }
-    @media (max-width: 960px) { .mid-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1120px) { .mid-grid { grid-template-columns: 1fr; } }
 
-    .section-title { font-size: 15px; font-weight: 600; margin-bottom: 14px; display: flex; justify-content: space-between; }
-    .bar-row { display: grid; grid-template-columns: 130px 1fr 56px; align-items: center; gap: 10px; margin-bottom: 9px; font-size: 13px; }
-    .bar-track { height: 10px; background: #0c1428; border-radius: 6px; overflow: hidden; }
+    .section-title { font-size: 14px; font-weight: 600; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+    .bar-row { display: grid; grid-template-columns: 125px 1fr 52px; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12.5px; }
+    .bar-track { height: 9px; background: #0c1428; border-radius: 6px; overflow: hidden; }
     .bar-fill { height: 100%; border-radius: 6px; transition: width 0.3s ease; }
 
-    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid rgba(35, 48, 82, 0.7); }
-    th { color: var(--muted); font-weight: 600; background: rgba(11, 16, 32, 0.65); position: sticky; top: 0; }
+    .bottom-grid { display: grid; grid-template-columns: 1.75fr 1fr; gap: 14px; }
+    @media (max-width: 1120px) { .bottom-grid { grid-template-columns: 1fr; } }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 8px 9px; text-align: left; border-bottom: 1px solid rgba(35, 51, 89, 0.7); }
+    th { color: var(--muted); font-weight: 600; background: rgba(8, 13, 26, 0.85); position: sticky; top: 0; }
+    tbody tr { cursor: pointer; transition: background 0.12s; }
+    tbody tr:hover { background: rgba(56, 189, 248, 0.08); }
     .table-wrap { max-height: 410px; overflow-y: auto; border-radius: 8px; }
     .badge {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
       text-transform: uppercase;
     }
     .sev-critical { background: rgba(236, 72, 153, 0.2); color: #f472b6; border: 1px solid rgba(236, 72, 153, 0.45); }
     .sev-high { background: rgba(239, 68, 68, 0.18); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.45); }
     .sev-medium { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45); }
     .sev-low { background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); }
+    .drift-stable { color: var(--ok); }
+    .drift-warning { color: var(--warn); }
+    .drift-drifting { color: var(--danger); }
     .mono { font-family: "Cascadia Code", Consolas, monospace; }
+    .explain-box { font-size: 12.5px; line-height: 1.55; }
+    .explain-meta { background: var(--panel-2); border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--panel-border); }
+    .shap-item { display: grid; grid-template-columns: 145px 1fr 56px; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12px; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
-      <h1>NIDS v1.0 · AFCM-MoE 实时网络入侵检测看板</h1>
-      <p>Zeek 6/7/8 遥测 · C++20 滑动窗口特征聚合 (52 维) · 核模糊聚类 AFCM++ · 残差注意力 MoE + 零日 OOD 感知</p>
+      <h1>NIDS v2.0 · Deep-DFC Hybrid Cascade 实时威胁感知看板</h1>
+      <p>Zeek 7/8 (JA4/QUIC/DoH) · 76 维零碰撞特征 · Stage-0 早退 · LightGBM/CatBoost + PLR-TabM + Deep-DFC 双池模糊原型 + Split Conformal + TreeSHAP</p>
     </div>
     <div class="controls">
       <span class="pill"><span class="dot" id="ws-dot"></span><span id="backend-label">连接中...</span></span>
-      <button class="primary" onclick="triggerReplay()">回放仿真 Zeek 攻击流 (120 条)</button>
+      <button id="ema-btn" onclick="toggleEma()">在线 EMA 自适应: 关</button>
+      <button onclick="resetEma()">回滚锚点</button>
+      <button class="primary" onclick="triggerReplay()">回放仿真 Zeek 流 (150 条)</button>
       <button onclick="resetStats()">重置计数</button>
     </div>
   </header>
@@ -102,81 +117,126 @@
     <div class="card">
       <div class="kpi-label">总检测连接流</div>
       <div class="kpi-value" id="kpi-total">0</div>
-      <div class="kpi-sub">52 维多模态特征实时评估</div>
+      <div class="kpi-sub">76 维零碰撞 + 10s 归纳图谱</div>
     </div>
     <div class="card">
       <div class="kpi-label">拦截威胁攻击</div>
       <div class="kpi-value" style="color: var(--danger)" id="kpi-attacks">0</div>
-      <div class="kpi-sub" id="kpi-attack-rate">占比 0.0%</div>
+      <div class="kpi-sub" id="kpi-attack-rate">攻击占比 0.0%</div>
     </div>
     <div class="card">
-      <div class="kpi-label">零日 / OOD 异常预警</div>
+      <div class="kpi-label">Stage-0 极速早退率</div>
+      <div class="kpi-value" style="color: var(--ok)" id="kpi-early-exit">0.0%</div>
+      <div class="kpi-sub" id="kpi-early-sub">抗 10G+ 洪泛快通路</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">零日 / Conformal 拒识</div>
       <div class="kpi-value" style="color: var(--critical)" id="kpi-ood">0</div>
-      <div class="kpi-sub">高斯核距离 + 预测熵联合感知</div>
+      <div class="kpi-sub" id="kpi-conformal-sub">保形安全护栏 + 原型几何</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">在线概念漂移 (PSI)</div>
+      <div class="kpi-value drift-stable" id="kpi-drift">STABLE</div>
+      <div class="kpi-sub" id="kpi-drift-sub">Max PSI 0.000 · ADWIN 正常</div>
     </div>
     <div class="card">
       <div class="kpi-label">单流平均推理延迟</div>
       <div class="kpi-value" style="color: var(--accent)" id="kpi-latency">0 µs</div>
-      <div class="kpi-sub">ONNX Runtime / PyTorch 端到端</div>
+      <div class="kpi-sub">ONNX Runtime + GBDT 级联</div>
     </div>
   </section>
 
   <section class="mid-grid">
     <div class="card">
-      <div class="section-title"><span>威胁类别分布 (10 类统一威胁谱系)</span><span style="color:var(--muted);font-size:12px" id="cls-summary"></span></div>
+      <div class="section-title"><span>威胁类别分布 (10 类 + 零日拒识)</span></div>
       <div id="class-bars"></div>
     </div>
     <div class="card">
-      <div class="section-title"><span>AFCM++ 模糊聚类子空间负载分布</span><span style="color:var(--muted);font-size:12px">Stage I 路由热度</span></div>
+      <div class="section-title"><span>Deep-DFC 双池模糊原型路由热度</span><span style="color:var(--muted);font-size:11.5px">正常池 / 攻击池</span></div>
       <div id="cluster-bars"></div>
+    </div>
+    <div class="card">
+      <div class="section-title"><span>MITRE ATT&CK 战术态势 & 漂移监控</span></div>
+      <div id="mitre-bars"></div>
     </div>
   </section>
 
-  <section class="card">
-    <div class="section-title">
-      <span>实时入侵告警流 (ECS 标准格式)</span>
-      <span style="color:var(--muted);font-size:12px" id="alert-count">0 条告警</span>
+  <section class="bottom-grid">
+    <div class="card">
+      <div class="section-title">
+        <span>实时入侵告警流 (ECS v2.0 标准 · 点击任意行查看 TreeSHAP 与原型归因)</span>
+        <span style="color:var(--muted);font-size:12px" id="alert-count">0 条告警</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间 (UTC)</th>
+              <th>等级</th>
+              <th>威胁类别</th>
+              <th>MITRE</th>
+              <th>源 -> 目的端点</th>
+              <th>置信度</th>
+              <th>偏离 σ / 熵</th>
+            </tr>
+          </thead>
+          <tbody id="alerts-body"></tbody>
+        </table>
+      </div>
     </div>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>时间戳 (UTC)</th>
-            <th>等级</th>
-            <th>威胁类别</th>
-            <th>源端点</th>
-            <th>目的端点</th>
-            <th>协议 / 服务</th>
-            <th>置信度</th>
-            <th>OOD 分值</th>
-            <th>AFCM 簇</th>
-          </tr>
-        </thead>
-        <tbody id="alerts-body"></tbody>
-      </table>
+
+    <div class="card">
+      <div class="section-title"><span>SOC 立体可解释研判抽屉 (TreeSHAP + Deep-DFC)</span></div>
+      <div id="explain-panel" class="explain-box" style="color:var(--muted)">
+        点击左侧任意一条告警，即可查看毫秒级 TreeSHAP Top-5 特征贡献、Deep-DFC 原型偏离证据与 MITRE ATT&CK 战术建议。
+      </div>
     </div>
   </section>
 
   <script>
     const alertsCache = [];
+    let emaEnabled = false;
 
     async function fetchHealth() {
       try {
         const res = await fetch('/api/health');
         const h = await res.json();
+        emaEnabled = Boolean(h.enable_ema_adaptation);
+        updateEmaButton();
         document.getElementById('backend-label').textContent =
-          `${h.backend} · ${h.num_features}维特征 · ${h.num_clusters}模糊簇`;
+          `v${h.engine_version} · ${h.backend} · ${h.num_features}维 · ${h.num_clusters}原型`;
       } catch (e) {
         document.getElementById('backend-label').textContent = '离线';
       }
     }
 
-    function renderBars(containerId, counts, colorFn) {
+    function updateEmaButton() {
+      const btn = document.getElementById('ema-btn');
+      btn.textContent = `在线 EMA 自适应: ${emaEnabled ? '开 (防投毒护栏)' : '关'}`;
+      btn.className = emaEnabled ? 'active-ema' : '';
+    }
+
+    async function toggleEma() {
+      const res = await fetch('/api/ema/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !emaEnabled })
+      });
+      const data = await res.json();
+      emaEnabled = Boolean(data.enable_ema_adaptation);
+      updateEmaButton();
+    }
+
+    async function resetEma() {
+      await fetch('/api/ema/reset', { method: 'POST' });
+    }
+
+    function renderBars(containerId, counts, colorFn, emptyMsg) {
       const el = document.getElementById(containerId);
-      const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]);
+      const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]).slice(0, 8);
       const maxVal = Math.max(1, ...entries.map(x => x[1]));
       if (!entries.length) {
-        el.innerHTML = '<div style="color:var(--muted);font-size:13px">暂无实时流量，可点击右上角按钮回放仿真 Zeek 流</div>';
+        el.innerHTML = `<div style="color:var(--muted);font-size:12.5px">${emptyMsg || '暂无实时数据'}</div>`;
         return;
       }
       el.innerHTML = entries.map(([label, val]) => {
@@ -190,41 +250,97 @@
       }).join('');
     }
 
+    function renderDrift(d) {
+      if (!d || !d.status) return;
+      const el = document.getElementById('kpi-drift');
+      const sub = document.getElementById('kpi-drift-sub');
+      const st = String(d.status).toUpperCase();
+      el.textContent = st;
+      el.className = 'kpi-value ' + (d.status === 'drifting' ? 'drift-drifting' : (d.status === 'warning' ? 'drift-warning' : 'drift-stable'));
+      sub.textContent = `Max PSI ${(d.max_psi || 0).toFixed(3)} · 拒识率 ${((d.recent_abstain_rate || 0) * 100).toFixed(1)}%`;
+    }
+
     function renderMetrics(m) {
       document.getElementById('kpi-total').textContent = m.total_flows.toLocaleString();
       document.getElementById('kpi-attacks').textContent = m.attack_flows.toLocaleString();
-      document.getElementById('kpi-attack-rate').textContent = `占比 ${(m.attack_rate * 100).toFixed(1)}%`;
+      document.getElementById('kpi-attack-rate').textContent = `攻击占比 ${(m.attack_rate * 100).toFixed(1)}%`;
+      document.getElementById('kpi-early-exit').textContent = `${((m.early_exit_rate || 0) * 100).toFixed(1)}%`;
+      document.getElementById('kpi-early-sub').textContent = `早退放行 ${(m.stage0_exited_flows || 0).toLocaleString()} 条`;
       document.getElementById('kpi-ood').textContent = m.zero_day_anomalies.toLocaleString();
+      document.getElementById('kpi-conformal-sub').textContent = `Conformal 拒识 ${m.conformal_abstains || 0} 条`;
       document.getElementById('kpi-latency').textContent = `${m.avg_inference_us.toFixed(1)} µs`;
 
       renderBars('class-bars', m.class_counts, (lbl) =>
-        lbl === 'Benign' ? '#22c55e' : (lbl === 'ZeroDay_Anomaly' ? '#ec4899' : '#ef4444')
+        lbl === 'Benign' ? '#22c55e' : (lbl.includes('ZeroDay') ? '#ec4899' : '#ef4444'),
+        '点击右上角回放按钮体验实时检测'
       );
-      const clusterNamed = {};
-      Object.entries(m.cluster_counts || {}).forEach(([k, v]) => clusterNamed[`Cluster #${k}`] = v);
-      renderBars('cluster-bars', clusterNamed, () => '#38bdf8');
+      const protoNamed = {};
+      Object.entries(m.cluster_counts || {}).forEach(([k, v]) => protoNamed[`Proto #${k}`] = v);
+      renderBars('cluster-bars', protoNamed, () => '#38bdf8', '暂无原型路由数据');
+      renderBars('mitre-bars', m.mitre_tactic_counts, () => '#a78bfa', '尚无 MITRE ATT&CK 战术告警');
+    }
+
+    function showExplain(idx) {
+      const a = alertsCache[idx];
+      if (!a) return;
+      const panel = document.getElementById('explain-panel');
+      const t = a.threat || {};
+      const dfc = a.deep_dfc || {};
+      const exp = a.explain || {};
+      const mitre = t.mitre_attck || {};
+      const topFeats = exp.top_features || [];
+      const maxAbs = Math.max(0.001, ...topFeats.map(f => Math.abs(f.contribution || 0)));
+
+      const shapHtml = topFeats.length
+        ? topFeats.map(f => {
+            const c = Number(f.contribution || 0);
+            const pct = Math.min(100, Math.round((Math.abs(c) / maxAbs) * 100));
+            const color = c >= 0 ? '#f87171' : '#38bdf8';
+            return `
+              <div class="shap-item">
+                <span class="mono" title="${f.feature}">${f.feature}</span>
+                <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${color}"></div></div>
+                <span class="mono" style="text-align:right;color:${color}">${c >= 0 ? '+' : ''}${c.toFixed(2)}</span>
+              </div>`;
+          }).join('')
+        : '<div style="color:var(--muted)">无特征归因详情</div>';
+
+      panel.innerHTML = `
+        <div class="explain-meta">
+          <div style="font-weight:700;color:var(--text);margin-bottom:4px">
+            ${t.classification} · <span class="mono" style="color:var(--purple)">${mitre.tactic_id || '-'} / ${mitre.technique_id || '-'}</span>
+          </div>
+          <div style="color:var(--muted);font-size:12px">${mitre.tactic_name || ''} — ${mitre.technique_name || ''}</div>
+          <div style="margin-top:8px;color:var(--text)">${exp.summary || '基于 Deep-DFC 几何距离与双范式融合判定'}</div>
+          <div class="mono" style="margin-top:6px;font-size:11.5px;color:var(--accent)">
+            偏离正常原型: ${(dfc.proto_deviation_sigma || 0).toFixed(2)}σ | 模糊熵: ${(dfc.fuzzy_entropy || 0).toFixed(3)} | 保形集合大小: ${t.conformal_set_size ?? 1}
+          </div>
+        </div>
+        <div style="font-weight:600;color:var(--text);margin-bottom:8px">Top-5 特征贡献 (${exp.method || 'TreeSHAP'})</div>
+        ${shapHtml}
+      `;
     }
 
     function renderAlerts(list) {
       const tbody = document.getElementById('alerts-body');
       document.getElementById('alert-count').textContent = `${list.length} 条近期告警`;
-      tbody.innerHTML = list.slice(0, 80).map(a => {
+      tbody.innerHTML = list.slice(0, 80).map((a, idx) => {
         const sev = a.event.severity_label || 'low';
-        const t = a.threat;
-        const m = a.afcm_moe;
+        const t = a.threat || {};
+        const dfc = a.deep_dfc || {};
+        const mitre = t.mitre_attck || {};
         return `
-          <tr>
+          <tr onclick="showExplain(${idx})">
             <td class="mono">${(a['@timestamp'] || '').slice(11, 19)}</td>
             <td><span class="badge sev-${sev}">${sev}</span></td>
-            <td style="font-weight:600">${t.classification}${t.is_zero_day_anomaly ? ' ⚡OOD' : ''}</td>
-            <td class="mono">${a.source.ip}:${a.source.port}</td>
-            <td class="mono">${a.destination.ip}:${a.destination.port}</td>
-            <td class="mono">${a.network.transport}/${a.network.protocol}</td>
-            <td class="mono">${(t.confidence * 100).toFixed(1)}%</td>
-            <td class="mono">${t.ood_score.toFixed(2)}</td>
-            <td class="mono">#${m.dominant_cluster}</td>
+            <td style="font-weight:600">${t.classification}${t.is_conformal_abstain ? ' 🛡ABSTAIN' : (t.is_zero_day_anomaly ? ' ⚡OOD' : '')}</td>
+            <td class="mono" style="color:var(--purple)">${mitre.technique_id || '-'}</td>
+            <td class="mono">${a.source.ip}:${a.source.port} → ${a.destination.ip}:${a.destination.port}</td>
+            <td class="mono">${((t.confidence || 0) * 100).toFixed(1)}%</td>
+            <td class="mono">${(dfc.proto_deviation_sigma || 0).toFixed(1)}σ / ${(dfc.fuzzy_entropy || 0).toFixed(2)}</td>
           </tr>`;
       }).join('');
+      if (list.length > 0) showExplain(0);
     }
 
     async function triggerReplay() {
@@ -232,7 +348,7 @@
       await fetch('/api/replay/demo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ num_records: 120, seed })
+        body: JSON.stringify({ num_records: 150, seed })
       });
     }
 
@@ -250,6 +366,7 @@
       ws.onmessage = (evt) => {
         const msg = JSON.parse(evt.data);
         if (msg.metrics) renderMetrics(msg.metrics);
+        if (msg.drift) renderDrift(msg.drift);
         if (msg.type === 'init' && msg.alerts) {
           alertsCache.length = 0;
           alertsCache.push(...msg.alerts);

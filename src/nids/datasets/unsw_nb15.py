@@ -1,11 +1,11 @@
-"""UNSW-NB15 现代综合网络入侵检测数据集适配器。
+"""UNSW-NB15 现代综合网络入侵检测数据集适配器 (v2.0 76 维零碰撞无损映射)。
 
 UNSW-NB15 原生基于 Argus + Bro(Zeek) 提取 42 维特征，涵盖 Normal 与 9 类现代攻击：
   Fuzzers, Analysis, Backdoor, DoS, Exploits, Generic, Reconnaissance, Shellcode, Worms。
-支持两种加载模式：
-  - `canonical`: 无损映射到统一 52 维 Zeek 规范特征空间，可与 CICDDoS2019 / CIC-IDS2017 联合训练
-    并直接部署到实时 Zeek 传感器；
-  - `native`: 保留 UNSW-NB15 全部原生数值与类别特征，用于单数据集 SOTA 基准评测。
+v2.0 升级亮点：
+  - 彻底消除 v1.0 的 TTL/Port 槽位碰撞：UNSW 官方分割缺失的端口与内网标记诚实置 `NaN`；
+  - 无损恢复全部 UNSW 顶级判别特征：`sttl`, `dttl`, `tcprtt`, `synack`, `swin`, `dwin`,
+    `sjit/djit` (IAT 抖动), `ct_state_ttl`, `ct_dst_ltm`, `ct_src_ltm`, `ct_dst_src_ltm`。
 """
 
 from __future__ import annotations
@@ -49,6 +49,12 @@ def _col(df: pd.DataFrame, name: str, default: float = 0.0) -> np.ndarray:
     return np.full(len(df), default, dtype=np.float64)
 
 
+def _col_opt(df: pd.DataFrame, name: str) -> np.ndarray:
+    if name in df.columns:
+        return pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=np.float64)
+    return np.full(len(df), np.nan, dtype=np.float64)
+
+
 def _str_col(df: pd.DataFrame, name: str, default: str = "-") -> pd.Series:
     if name in df.columns:
         return df[name].fillna(default).astype(str).str.strip()
@@ -56,9 +62,9 @@ def _str_col(df: pd.DataFrame, name: str, default: str = "-") -> pd.Series:
 
 
 def _map_unsw_to_canonical_features(df: pd.DataFrame) -> np.ndarray:
-    """将 UNSW-NB15 DataFrame 向量化映射至统一 52 维规范特征矩阵。"""
+    """将 UNSW-NB15 DataFrame 向量化无损映射至统一 76 维零碰撞规范特征矩阵（缺失槽位保留 NaN）。"""
     n = len(df)
-    x = np.zeros((n, CANONICAL_FEATURE_DIM), dtype=np.float32)
+    x = np.full((n, CANONICAL_FEATURE_DIM), np.nan, dtype=np.float32)
 
     dur = np.maximum(_col(df, "dur"), 0.0)
     safe_dur = np.maximum(dur, 1e-4)
@@ -87,8 +93,14 @@ def _map_unsw_to_canonical_features(df: pd.DataFrame) -> np.ndarray:
     rate = np.maximum(_col(df, "rate"), np.divide(total_pkts, safe_dur))
     sinpkt = np.maximum(_col(df, "sinpkt"), 0.0)
     dinpkt = np.maximum(_col(df, "dinpkt"), 0.0)
-    mean_iat_ms = np.where((sinpkt + dinpkt) > 0, 0.5 * (sinpkt + dinpkt), (dur * 1000.0) / np.maximum(total_pkts, 1.0))
+    mean_iat_ms = np.where(
+        (sinpkt + dinpkt) > 0,
+        0.5 * (sinpkt + dinpkt),
+        (dur * 1000.0) / np.maximum(total_pkts, 1.0),
+    )
 
+    sjit = np.maximum(_col(df, "sjit"), 0.0)
+    djit = np.maximum(_col(df, "djit"), 0.0)
     synack = np.maximum(_col(df, "synack"), 0.0)
     ackdat = np.maximum(_col(df, "ackdat"), 0.0)
     tcprtt = np.maximum(_col(df, "tcprtt"), 0.0)
@@ -98,28 +110,26 @@ def _map_unsw_to_canonical_features(df: pd.DataFrame) -> np.ndarray:
     ct_srv_dst = np.maximum(_col(df, "ct_srv_dst"), 1.0)
     ct_dst_ltm = np.maximum(_col(df, "ct_dst_ltm"), 1.0)
     ct_src_ltm = np.maximum(_col(df, "ct_src_ltm"), 1.0)
-    ct_dst_sport_ltm = np.maximum(_col(df, "ct_dst_sport_ltm"), 1.0)
     ct_src_dport_ltm = np.maximum(_col(df, "ct_src_dport_ltm"), 1.0)
+    ct_dst_src_ltm = np.maximum(_col(df, "ct_dst_src_ltm"), 1.0)
 
     is_sm_ips_ports = _col(df, "is_sm_ips_ports")
-    sttl = _col(df, "sttl")
-    dttl = _col(df, "dttl")
+    sttl = _col_opt(df, "sttl")
+    dttl = _col_opt(df, "dttl")
+    swin = _col_opt(df, "swin")
+    dwin = _col_opt(df, "dwin")
+    ct_state_ttl = _col_opt(df, "ct_state_ttl")
     trans_depth = _col(df, "trans_depth")
     resp_body_len = _col(df, "response_body_len")
     ct_flw_http_mthd = _col(df, "ct_flw_http_mthd")
 
-    # Group 1: 基础流与传输层 (0..11)
+    # Group 1: 基础流与传输层 (0..11) — 缺失端口与内外网标记诚实保留 NaN，零语义碰撞！
     x[:, 0] = dur
     x[:, 1] = proto_ids
     x[:, 2] = service_ids
     x[:, 3] = state_ids
-    x[:, 4] = np.clip(sttl / 255.0, 0.0, 1.0)
-    x[:, 5] = np.clip(dttl / 255.0, 0.0, 1.0)
-    x[:, 6] = (service_ids > 0).astype(np.float64)
-    x[:, 7] = (service_ids == 0).astype(np.float64)
-    x[:, 8] = (_col(df, "swin") > 0).astype(np.float64)
-    x[:, 9] = (_col(df, "dwin") > 0).astype(np.float64)
-    x[:, 10] = (is_sm_ips_ports > 0).astype(np.float64)
+    # 4..9 (src_port_norm, dst_port_norm, dst_port_is_*, is_local_*) 保留 NaN
+    x[:, 10] = (is_sm_ips_ports > 0).astype(np.float32)
     x[:, 11] = (sloss + dloss) * 64.0
 
     # Group 2: 流量体量与双向不对称 (12..23)
@@ -156,8 +166,13 @@ def _map_unsw_to_canonical_features(df: pd.DataFrame) -> np.ndarray:
 
     # Group 4: TCP 状态与标志位 (32..39)
     is_tcp = (proto_ids == 1).astype(np.float64)
-    syn_est = is_tcp * ((state_series.isin(["INT", "REQ", "S0", "CON", "FIN"])).astype(np.float64) + (synack > 0).astype(np.float64))
-    ack_est = is_tcp * ((ackdat > 0).astype(np.float64) + (state_series.isin(["CON", "FIN", "SF"])).astype(np.float64))
+    syn_est = is_tcp * (
+        state_series.isin(["INT", "REQ", "S0", "CON", "FIN"]).astype(np.float64)
+        + (synack > 0).astype(np.float64)
+    )
+    ack_est = is_tcp * (
+        (ackdat > 0).astype(np.float64) + state_series.isin(["CON", "FIN", "SF"]).astype(np.float64)
+    )
     fin_est = is_tcp * state_series.isin(["FIN", "CLO", "SF"]).astype(np.float64)
     rst_est = is_tcp * state_series.isin(["RST", "REJ", "RSTO", "RSTR"]).astype(np.float64)
     psh_est = is_tcp * (orig_pkts > 2).astype(np.float64)
@@ -172,34 +187,59 @@ def _map_unsw_to_canonical_features(df: pd.DataFrame) -> np.ndarray:
     x[:, 38] = syn_est / (ack_est + 1.0)
     x[:, 39] = rst_est / (total_pkts + 1.0)
 
-    # Group 5: L7 应用层深度上下文 (40..45)
+    # Group 5: L7 应用层深度上下文 (40..49)
     is_tls = service_series.isin(["ssl", "tls", "https"]).to_numpy(dtype=np.float64)
     is_dns = (service_series == "dns").to_numpy(dtype=np.float64)
-    is_http = ((service_series == "http") | (ct_flw_http_mthd > 0) | (trans_depth > 0)).to_numpy(dtype=np.float64)
+    is_http = (
+        (service_series == "http") | (ct_flw_http_mthd > 0) | (trans_depth > 0)
+    ).to_numpy(dtype=np.float64)
+    is_quic = (service_series == "quic").to_numpy(dtype=np.float64)
     x[:, 40] = is_tls
     x[:, 41] = is_tls * np.log1p(orig_mean)
     x[:, 42] = is_dns
     x[:, 43] = is_dns * np.log1p(orig_bytes)
     x[:, 44] = is_http
     x[:, 45] = is_http * (np.log1p(resp_body_len) + 0.5 * ct_flw_http_mthd)
+    x[:, 46] = is_quic
+    # 47..49 (doh_suspect, ja4_hash_bucket, ja4s_hash_bucket) 保留 NaN
 
-    # Group 6: 滑动窗口行为图谱 (46..51)
-    ct_state_ttl = _col(df, "ct_state_ttl")
-    x[:, 46] = ct_dst_ltm
-    x[:, 47] = np.clip(ct_state_ttl / 6.0, 0.0, 1.0)
-    x[:, 48] = np.clip(rst_est * (ct_dst_sport_ltm / np.maximum(ct_dst_ltm, 1.0)), 0.0, 1.0)
-    x[:, 49] = ct_src_ltm
-    x[:, 50] = np.clip(ct_src_dport_ltm / np.maximum(ct_src_ltm, 1.0), 0.0, 1.0)
-    x[:, 51] = np.clip(ct_srv_dst / np.maximum(ct_dst_ltm, 1.0), 0.0, 1.0)
+    # Group 6: 精细包长、IAT 抖动、TTL、TCP RTT/窗口与 UNSW 核心状态机特征 (50..68)
+    # 50..55 (pkt_len_max/min/std, fwd/bwd_pkt_len_*) 保留 NaN
+    x[:, 56] = 0.5 * (sjit + djit)       # iat_std_ms (UNSW 双向包到达抖动毫秒)
+    # 57..58 (iat_max_ms, iat_min_ms) 保留 NaN
+    x[:, 59] = np.clip(sttl, 0.0, 255.0)
+    x[:, 60] = np.clip(dttl, 0.0, 255.0)
+    x[:, 61] = tcprtt * 1000.0           # tcp_rtt_ms
+    x[:, 62] = synack * 1000.0           # tcp_synack_ms
+    x[:, 63] = np.maximum(swin, 0.0)     # init_fwd_win_bytes
+    x[:, 64] = np.maximum(dwin, 0.0)     # init_bwd_win_bytes
+    # 65..67 (fwd_seg_size_min, active_mean_ms, idle_mean_ms) 保留 NaN
+    x[:, 68] = np.maximum(ct_state_ttl, 0.0)
 
-    return np.nan_to_num(x, nan=0.0, posinf=1e9, neginf=0.0).astype(np.float32)
+    # Group 7: 滑动窗口与无身份归纳主机图谱 (69..75)
+    x[:, 69] = ct_dst_ltm
+    # 70..71 (win2s_dst_syn_err_rate, win2s_dst_rej_err_rate) UNSW 无精确 2s SYN/REJ 比例，保留 NaN
+    x[:, 72] = ct_src_ltm
+    x[:, 73] = np.clip(ct_src_dport_ltm / np.maximum(ct_src_ltm, 1.0), 0.0, 1.0)
+    x[:, 74] = np.clip(ct_srv_dst / np.maximum(ct_dst_ltm, 1.0), 0.0, 1.0)
+    # 由最近 100 流统计无身份估算目的入度与源出度联合扇出指标
+    est_in_deg = np.maximum(ct_dst_ltm / np.maximum(ct_dst_src_ltm, 1.0), 1.0)
+    est_out_deg = np.maximum(ct_src_ltm / np.maximum(ct_dst_src_ltm, 1.0), 1.0)
+    x[:, 75] = np.log1p(est_out_deg) + np.log1p(est_in_deg)
+
+    # 仅清洗 ±Inf，完整保留 NaN 缺失语义供 GBDT/缺失掩码利用
+    x[np.isposinf(x)] = 1e9
+    x[np.isneginf(x)] = 0.0
+    return x.astype(np.float32, copy=False)
 
 
 def _map_unsw_labels(df: pd.DataFrame) -> tuple[np.ndarray, dict[str, int]]:
     if "attack_cat" in df.columns:
         raw_series = df["attack_cat"].fillna("Normal").astype(str).str.strip()
         counts = raw_series.value_counts().to_dict()
-        mapped = raw_series.str.lower().map(lambda s: CLASS_TO_ID[UNSW_TO_CANONICAL.get(s, "Analysis_Other")])
+        mapped = raw_series.str.lower().map(
+            lambda s: CLASS_TO_ID[UNSW_TO_CANONICAL.get(s, "Analysis_Other")]
+        )
         return mapped.to_numpy(dtype=np.int64), {str(k): int(v) for k, v in counts.items()}
     if "label" in df.columns:
         binary = pd.to_numeric(df["label"], errors="coerce").fillna(0).astype(int).to_numpy(dtype=np.int64)
@@ -222,7 +262,6 @@ def _extract_unsw_native_features(
     for col in cat_cols:
         train_vals = train_out[col].fillna("-").astype(str).str.strip().str.lower()
         test_vals = test_out[col].fillna("-").astype(str).str.strip().str.lower()
-        # 使用频次编码 + 确定性映射，无未知类崩溃风险
         freq = train_vals.value_counts(normalize=True).to_dict()
         train_out[col] = train_vals.map(freq).fillna(0.0).astype(np.float64)
         test_out[col] = test_vals.map(freq).fillna(0.0).astype(np.float64)
@@ -237,7 +276,7 @@ def _extract_unsw_native_features(
 
 
 class UnswNb15Adapter(BaseDatasetAdapter):
-    """UNSW-NB15 数据集官方分割加载与特征映射器。"""
+    """UNSW-NB15 数据集官方分割加载与 76 维特征映射器。"""
 
     name = "unsw_nb15"
 
@@ -261,8 +300,6 @@ class UnswNb15Adapter(BaseDatasetAdapter):
         train_df = pd.read_csv(train_csv, low_memory=False)
         test_df = pd.read_csv(test_csv, low_memory=False)
 
-        # 注意：UNSW-NB15 官方文件名历史上常把 175,341 行称为 training-set、82,332 行称为 testing-set；
-        # 若检测到 test 比 train 更大（如部分镜像命名互换），自动把大集合作为训练集以保持标准实验习惯。
         if len(test_df) > len(train_df):
             train_df, test_df = test_df, train_df
 

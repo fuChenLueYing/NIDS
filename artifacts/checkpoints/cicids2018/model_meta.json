@@ -1,16 +1,6 @@
 {
-  "version": "1.0.0",
-  "arch_config": {
-    "in_features": 52,
-    "num_clusters": 8,
-    "num_classes": 10,
-    "expert_hidden_dim": 192,
-    "expert_num_blocks": 3,
-    "expert_dropout": 0.2,
-    "fusion_hidden_dim": 128,
-    "fusion_dropout": 0.15,
-    "use_global_skip": true
-  },
+  "engine_version": "2.0",
+  "architecture": "Deep-DFC Hybrid Cascade",
   "class_names": [
     "Benign",
     "DoS_DDoS",
@@ -23,6 +13,34 @@
     "Generic",
     "Analysis_Other"
   ],
+  "num_classes": 10,
+  "deep_dfc_arch": {
+    "in_features": 76,
+    "num_classes": 10,
+    "tabm_hidden_dim": 192,
+    "tabm_num_blocks": 3,
+    "tabm_ensemble_size": 8,
+    "plr_num_frequencies": 8,
+    "ssm_d_model": 64,
+    "ssm_d_state": 16,
+    "metric_dim": 64,
+    "num_benign_prototypes": 6,
+    "num_attack_prototypes": 12,
+    "dropout": 0.15
+  },
+  "meta_fusion": {
+    "w_lgbm": 0.5236829902683747,
+    "w_catboost": 0.1972740694279578,
+    "w_deep_dfc": 0.27904294030366744,
+    "temperature": 0.6396393597830916,
+    "benign_logit_bias": 0.0,
+    "ood_dist_mean": 0.04618048667907715,
+    "ood_dist_std": 0.11368940770626068,
+    "ood_ent_mean": 0.7424675226211548,
+    "ood_ent_std": 0.006457974668592215,
+    "ood_threshold": 4.281975269317627
+  },
+  "dataset": "cicids2018_canonical",
   "feature_names": [
     "duration",
     "proto_id",
@@ -70,20 +88,69 @@
     "dns_query_entropy",
     "http_present",
     "http_uri_entropy",
+    "quic_present",
+    "doh_suspect",
+    "ja4_hash_bucket",
+    "ja4s_hash_bucket",
+    "pkt_len_max",
+    "pkt_len_min",
+    "pkt_len_std",
+    "fwd_pkt_len_max",
+    "fwd_pkt_len_std",
+    "bwd_pkt_len_std",
+    "iat_std_ms",
+    "iat_max_ms",
+    "iat_min_ms",
+    "src_ttl",
+    "dst_ttl",
+    "tcp_rtt_ms",
+    "tcp_synack_ms",
+    "init_fwd_win_bytes",
+    "init_bwd_win_bytes",
+    "fwd_seg_size_min",
+    "active_mean_ms",
+    "idle_mean_ms",
+    "ct_state_ttl",
     "win2s_dst_conn_cnt",
     "win2s_dst_syn_err_rate",
     "win2s_dst_rej_err_rate",
     "win2s_src_conn_cnt",
     "win2s_src_uniq_dport_rate",
-    "win100_dst_same_srv_rate"
+    "win100_dst_same_srv_rate",
+    "win10s_inductive_host_fanout"
   ],
-  "ood_calibration": {
-    "dist_mean": 0.3181009590625763,
-    "dist_std": 0.3144843578338623,
-    "entropy_mean": 0.4000682830810547,
-    "entropy_std": 0.32592371106147766,
-    "dist_weight": 0.5,
-    "entropy_weight": 0.5,
-    "threshold": 1.5136862993240356
+  "onnx_max_diff": 7.7858567237854e-06,
+  "train_seconds": 154.44,
+  "early_exit_rate_test": 0.327246,
+  "conformal_alpha": 0.05,
+  "conformal_q_hat": 0.583815,
+  "branch_ablation": {
+    "lgbm": {
+      "accuracy": 0.931523385722401,
+      "macro_f1": 0.8747140379917736,
+      "weighted_f1": 0.9278070559948846,
+      "binary_dr": 0.9235406596908695,
+      "binary_fpr": 0.029909055975406686,
+      "roc_auc": 0.9887144217665425,
+      "pr_auc": 0.988322472297701
+    },
+    "catboost": {
+      "accuracy": 0.9286948494603294,
+      "macro_f1": 0.8619758347452855,
+      "weighted_f1": 0.9227558297385994,
+      "binary_dr": 0.9132363095554257,
+      "binary_fpr": 0.026194440886384014,
+      "roc_auc": 0.9856511083446875,
+      "pr_auc": 0.9856454204633278
+    },
+    "deep_dfc": {
+      "accuracy": 0.9159960234804014,
+      "macro_f1": 0.8040753881398187,
+      "weighted_f1": 0.9066927327402632,
+      "binary_dr": 0.8990545493174696,
+      "binary_fpr": 0.026066350710900472,
+      "roc_auc": 0.9778288537569853,
+      "pr_auc": 0.9791536789332747
+    }
   }
 }

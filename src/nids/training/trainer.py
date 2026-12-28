@@ -26,7 +26,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from nids.config import NidsConfig
 from nids.datasets.base import DatasetBundle
 from nids.features.preprocessor import FlowFeaturePreprocessor
-from nids.features.schema import LEGACY_11_FEATURE_INDICES
+from nids.features.schema import CANONICAL_FEATURE_DIM, LEGACY_11_FEATURE_INDICES
 from nids.models.afcm import AfcmClusterer
 from nids.models.afcm_moe import AfcmMoeModel, LegacyShallowAnn, OodCalibration
 from nids.models.losses import WeightedFocalLoss, compute_class_weights
@@ -471,8 +471,8 @@ def train_and_evaluate_legacy_baseline(
     set_global_seed(seed)
     device = resolve_device(device_pref)
 
-    # 若数据集为 52 维规范模式，抽取旧版对应的 11 维特征子集模拟旧引擎有限特征视野
-    if bundle.num_features == 52:
+    # 若数据集为 76 维规范模式，抽取对应的 11 维精简特征子集用于消融实验
+    if bundle.num_features == CANONICAL_FEATURE_DIM:
         idx = list(LEGACY_11_FEATURE_INDICES)
         x_tr_raw = bundle.x_train[:, idx]
         x_te_raw = bundle.x_test[:, idx]

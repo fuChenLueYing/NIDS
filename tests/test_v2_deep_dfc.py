@@ -1,0 +1,215 @@
+"""NIDS v2.0 重构版方案 B (Deep-DFC Hybrid Cascade) 核心模型与端到端级联单元测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from nids.config import NidsConfig
+from nids.datasets.synthetic import build_synthetic_bundle
+from nids.features import CANONICAL_FEATURE_DIM
+from nids.models import (
+    DeepDfcArchConfig,
+    DeepDfcHybridCascade,
+    DeepDfcLoss,
+    DeepDfcNeuralBranch,
+    DeepDfcPrototypeLayer,
+    FeatureGroupSelectiveSsm,
+    GbdtEnsembleBranch,
+    GbdtHyperConfig,
+    PlrTabMBackbone,
+    export_deep_dfc_to_onnx,
+)
+from nids.training import DeepDfcCascadeTrainer
+
+
+def test_plr_tabm_and_selective_ssm_shapes_and_missing_mask() -> None:
+    """验证 PLR-TabM 与跨 7 家族 Selective-SSM 的输出维度、缺失掩码安全性及梯度畅通性。"""
+    torch.manual_seed(42)
+    x = torch.randn(16, CANONICAL_FEATURE_DIM)
+    mask = (torch.rand(16, CANONICAL_FEATURE_DIM) > 0.75).float()
+
+    tabm = PlrTabMBackbone(
+        in_features=CANONICAL_FEATURE_DIM,
+        num_classes=10,
+        hidden_dim=64,
+        num_blocks=2,
+        ensemble_size=4,
+        num_frequencies=4,
+    )
+    h_tabm, member_logits, ens_var = tabm(x, mask)
+    assert h_tabm.shape == (16, 64)
+    assert member_logits.shape == (16, 4, 10)
+    assert ens_var.shape == (16,)
+    assert torch.all(torch.isfinite(member_logits))
+
+    ssm = FeatureGroupSelectiveSsm(in_features=CANONICAL_FEATURE_DIM, d_model=32, d_state=8)
+    h_ssm = ssm(x, mask)
+    assert h_ssm.shape == (16, 64)
+    assert torch.all(torch.isfinite(h_ssm))
+
+    loss = member_logits.sum() + h_ssm.sum()
+    loss.backward()
+    assert tabm.plr.frequencies.grad is not None
+
+
+def test_deep_dfc_dual_pool_and_anti_poisoning_ema_guard() -> None:
+    """验证 Deep-DFC 双池 Student-t 模糊原型、防坍缩损失与四重防投毒在线 EMA 护栏。"""
+    torch.manual_seed(7)
+    layer = DeepDfcPrototypeLayer(
+        in_dim=48, metric_dim=16, num_benign_prototypes=4, num_attack_prototypes=6
+    )
+    h = torch.randn(32, 48)
+    y = torch.zeros(32, dtype=torch.long)
+    y[16:] = 1
+
+    out = layer(h)
+    assert out.memberships.shape == (32, 10)
+    assert torch.allclose(out.memberships.sum(dim=-1), torch.ones(32), atol=1e-5)
+    assert torch.all((out.fuzzy_entropy >= 0.0) & (out.fuzzy_entropy <= 1.0001))
+
+    loss_fn = DeepDfcLoss()
+    loss = loss_fn(out, y, layer.prototypes, layer.num_benign)
+    assert torch.isfinite(loss) and float(loss.item()) >= 0.0
+
+    # 校准正常锚点与半径
+    z_clean = layer.prototypes[:4].detach().repeat(8, 1) + 0.05 * torch.randn(32, 16)
+    layer.calibrate_benign_anchors(z_clean, percentile=95.0)
+    anchor_before = layer.anchor_prototypes.clone()
+
+    # 1. 构造高置信、低熵、位于安全半径内的温和漂移正常流（16维每维 +0.04 => L2=0.16 < 0.25*1.25）
+    z_drift_benign = layer.prototypes[0].detach().unsqueeze(0).repeat(12, 1) + 0.04
+    rep_ok = layer.update_benign_prototypes_ema(
+        z_batch=z_drift_benign,
+        benign_probs=torch.full((12,), 0.995),
+        fuzzy_entropy=torch.full((12,), 0.20),
+        ema_decay=0.05,
+        max_anchor_drift=0.30,
+    )
+    assert rep_ok.accepted_count > 0
+    assert rep_ok.max_anchor_drift <= 0.3001
+
+    # 2. 构造慢速投毒攻击（远端离群 / 低置信 / 高模糊熵）-> 必须被防投毒护栏 100% 拒绝
+    z_poison = layer.prototypes[0].detach().unsqueeze(0).repeat(10, 1) + 12.0
+    rep_poison = layer.update_benign_prototypes_ema(
+        z_batch=z_poison,
+        benign_probs=torch.cat([torch.full((4,), 0.70), torch.full((6,), 0.995)]),
+        fuzzy_entropy=torch.cat([torch.full((4,), 0.20), torch.full((3,), 0.90), torch.full((3,), 0.15)]),
+    )
+    assert rep_poison.accepted_count == 0
+    assert rep_poison.rejected_low_confidence == 4
+    assert rep_poison.rejected_high_entropy == 3
+    assert rep_poison.rejected_out_of_radius == 3
+
+    # 3. 验证一键回滚至训练锁定锚点
+    layer.reset_ema_to_anchor()
+    assert torch.allclose(layer.prototypes.detach(), anchor_before)
+
+
+def test_gbdt_native_nan_discontinuous_classes() -> None:
+    """验证 LightGBM + CatBoost 原生处理 NaN 与不连续类别子集（如仅有类 0, 1, 6）无损还原 10 维概率。"""
+    rng = np.random.default_rng(99)
+    x = rng.normal(size=(360, CANONICAL_FEATURE_DIM)).astype(np.float32)
+    # 注入大面积跨库原生缺失 NaN
+    x[:, 4:10] = np.nan
+    x[:180, 50:55] = np.nan
+    y = np.array([0, 1, 6] * 120, dtype=np.int64)
+    # 为 3 个类构造清晰信号
+    x[y == 1, 0] += 4.0
+    x[y == 6, 45] += 5.0
+
+    branch = GbdtEnsembleBranch(
+        num_classes=10,
+        cfg=GbdtHyperConfig(
+            lgbm_n_estimators=40,
+            catboost_iterations=40,
+            use_catboost=True,
+            early_stopping_rounds=10,
+        ),
+    ).fit(x[:270], y[:270], x[270:], y[270:])
+
+    p_l = branch.predict_lgbm_proba(x[270:])
+    p_c = branch.predict_catboost_proba(x[270:])
+    assert p_l.shape == (90, 10)
+    assert p_c is not None and p_c.shape == (90, 10)
+    # 未出现的类别概率应严格为 0
+    assert np.all(p_l[:, 2] == 0.0) and np.all(p_c[:, 2] == 0.0)
+    assert np.allclose(p_l.sum(axis=1), 1.0, atol=1e-5)
+    assert np.allclose(p_c.sum(axis=1), 1.0, atol=1e-5)
+    assert float(np.mean(np.argmax(p_l, axis=1) == y[270:])) > 0.90
+
+
+def test_deep_dfc_neural_branch_onnx_export_parity(tmp_path: Path) -> None:
+    """验证完整 DeepDfcNeuralBranch 单图 ONNX 导出与 PyTorch 数值严格对齐。"""
+    arch = DeepDfcArchConfig(
+        in_features=CANONICAL_FEATURE_DIM,
+        num_classes=10,
+        tabm_hidden_dim=64,
+        tabm_num_blocks=2,
+        tabm_ensemble_size=4,
+        plr_num_frequencies=4,
+        ssm_d_model=32,
+        ssm_d_state=8,
+        metric_dim=32,
+        num_benign_prototypes=4,
+        num_attack_prototypes=6,
+    )
+    model = DeepDfcNeuralBranch(arch).eval()
+    onnx_path, max_diff = export_deep_dfc_to_onnx(model, tmp_path / "deep_dfc.onnx", verify=True)
+    assert onnx_path.exists()
+    assert max_diff < 1e-4
+
+
+def test_end_to_end_v2_deep_dfc_hybrid_cascade_training_and_reload(tmp_path: Path) -> None:
+    """端到端跑通重构版方案 B 完整 4 阶段训练 -> 零 pickle 保存 -> ONNX 重新加载 -> 推理一致性验证。"""
+    bundle = build_synthetic_bundle(num_records=1000, seed=42)
+    cfg = NidsConfig()
+    cfg.project.device = "cpu"
+    cfg.v2.stage0_n_estimators = 30
+    cfg.v2.lgbm_n_estimators = 45
+    cfg.v2.catboost_iterations = 45
+    cfg.v2.use_catboost = True
+    cfg.v2.tabm_hidden_dim = 64
+    cfg.v2.tabm_num_blocks = 1
+    cfg.v2.tabm_ensemble_size = 4
+    cfg.v2.plr_num_frequencies = 4
+    cfg.v2.ssm_d_model = 32
+    cfg.v2.metric_dim = 32
+    cfg.v2.num_benign_prototypes = 4
+    cfg.v2.num_attack_prototypes = 8
+    cfg.v2.deep_epochs = 6
+    cfg.v2.deep_batch_size = 128
+
+    ckpt_dir = tmp_path / "v2_ckpt"
+    artifacts = DeepDfcCascadeTrainer(cfg).fit_and_evaluate(
+        bundle, save_dir=ckpt_dir, export_onnx=True, verbose=False
+    )
+
+    assert artifacts.eval_report.accuracy > 0.90
+    assert artifacts.eval_report.binary_detection_rate > 0.90
+    assert artifacts.eval_report_early_exit.accuracy > 0.88
+    assert artifacts.onnx_path is not None and artifacts.onnx_path.exists()
+    assert artifacts.onnx_max_diff < 1e-4
+    assert "lgbm" in artifacts.branch_reports
+    assert "catboost" in artifacts.branch_reports
+    assert "deep_dfc" in artifacts.branch_reports
+
+    # 验证零 pickle 重新加载（ONNX 生产模式）与训练时预测严格一致
+    reloaded = DeepDfcHybridCascade.load(ckpt_dir, prefer_onnx=True, device="cpu")
+    assert reloaded.backend == "onnxruntime+gbdt"
+
+    pred_orig = artifacts.cascade.predict_batch(bundle.x_test[:32], enable_early_exit=False)
+    pred_reload = reloaded.predict_batch(bundle.x_test[:32], enable_early_exit=False)
+    assert np.allclose(pred_orig.probs, pred_reload.probs, atol=1e-4)
+    assert np.array_equal(pred_orig.preds, pred_reload.preds)
+    assert np.allclose(pred_orig.min_benign_dist, pred_reload.min_benign_dist, atol=1e-4)
+    assert np.allclose(pred_orig.fuzzy_entropy, pred_reload.fuzzy_entropy, atol=1e-4)
+
+    # 验证开启在线防投毒 EMA 模式可平滑运行且返回审计报告
+    pred_ema = reloaded.predict_batch(
+        bundle.x_test[:32], enable_early_exit=False, enable_ema_adaptation=True
+    )
+    assert pred_ema.ema_report is not None
+    assert pred_ema.ema_report.total_seen == 32

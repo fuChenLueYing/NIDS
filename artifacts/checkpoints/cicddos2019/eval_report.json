@@ -1,43 +1,43 @@
 {
-  "model_name": "NIDS v1.0 (AFCM-MoE)",
+  "model_name": "NIDS v2.0 Deep-DFC Hybrid Cascade (Full)",
   "dataset_name": "cicddos2019_canonical",
-  "num_samples": 161449,
-  "accuracy": 0.994339,
-  "macro_f1": 0.99138,
-  "weighted_f1": 0.994312,
-  "binary_detection_rate": 0.999796,
-  "binary_false_positive_rate": 0.026223,
-  "binary_f1": 0.99643,
-  "binary_roc_auc": 0.999946,
-  "binary_pr_auc": 0.999982,
-  "inference_latency_ms_per_1k": 6.6289,
-  "throughput_flows_per_sec": 150853.62,
+  "num_samples": 152353,
+  "accuracy": 0.998779,
+  "macro_f1": 0.997753,
+  "weighted_f1": 0.998778,
+  "binary_detection_rate": 0.999781,
+  "binary_false_positive_rate": 0.006379,
+  "binary_f1": 0.999271,
+  "binary_roc_auc": 0.999995,
+  "binary_pr_auc": 0.999999,
+  "inference_latency_ms_per_1k": 451.6774,
+  "throughput_flows_per_sec": 2213.97,
   "active_classes": [
     "Benign",
     "DoS_DDoS"
   ],
   "per_class": {
     "Benign": {
-      "precision": 0.9992,
-      "recall": 0.9738,
-      "f1": 0.9863,
-      "support": 33863
+      "precision": 0.9989,
+      "recall": 0.9936,
+      "f1": 0.9962,
+      "support": 24767
     },
     "DoS_DDoS": {
-      "precision": 0.9931,
+      "precision": 0.9988,
       "recall": 0.9998,
-      "f1": 0.9964,
+      "f1": 0.9993,
       "support": 127586
     }
   },
   "confusion_matrix": [
     [
-      32975,
-      888
+      24609,
+      158
     ],
     [
-      26,
-      127560
+      28,
+      127558
     ]
   ]
 }

@@ -1,4 +1,4 @@
-"""UNSW-NB15 / CIC-DDoS2019 / CIC-IDS-2018 / CIC-IDS2017 多数据集适配器与流式 Zip 抽取测试。"""
+"""UNSW-NB15 / CIC-DDoS2019 / CIC-IDS-2018 / CIC-IDS2017 76 维零碰撞适配器与流式 Zip 抽取测试。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from nids.datasets import (
     load_processed_bundle_npz,
     save_processed_bundle_npz,
 )
-from nids.features import CANONICAL_FEATURE_DIM, CLASS_TO_ID
+from nids.features import CANONICAL_FEATURE_DIM, CANONICAL_FEATURES, CLASS_TO_ID
 
 
 def _make_mock_unsw_csv(path: Path, n: int = 80) -> None:
@@ -43,6 +43,8 @@ def _make_mock_unsw_csv(path: Path, n: int = 80) -> None:
             "dloss": rng.integers(0, 3, n),
             "sinpkt": rng.uniform(0.1, 20.0, n),
             "dinpkt": rng.uniform(0.0, 20.0, n),
+            "sjit": rng.uniform(0.0, 15.0, n),
+            "djit": rng.uniform(0.0, 15.0, n),
             "swin": rng.choice([0, 255], n),
             "dwin": rng.choice([0, 255], n),
             "tcprtt": rng.uniform(0.0, 0.2, n),
@@ -57,6 +59,7 @@ def _make_mock_unsw_csv(path: Path, n: int = 80) -> None:
             "ct_dst_ltm": rng.integers(1, 25, n),
             "ct_src_dport_ltm": rng.integers(1, 15, n),
             "ct_dst_sport_ltm": rng.integers(1, 15, n),
+            "ct_dst_src_ltm": rng.integers(1, 15, n),
             "ct_flw_http_mthd": rng.integers(0, 2, n),
             "ct_src_ltm": rng.integers(1, 25, n),
             "is_sm_ips_ports": rng.choice([0, 1], n),
@@ -69,9 +72,11 @@ def _make_mock_unsw_csv(path: Path, n: int = 80) -> None:
 
 def _make_mock_cic_df(labels: list[str], n: int = 80, ids2018_style: bool = False) -> pd.DataFrame:
     rng = np.random.default_rng(2)
+    base_ts = pd.date_range("2018-02-22 08:31:00", periods=n, freq="250ms")
     if ids2018_style:
         return pd.DataFrame(
             {
+                "Timestamp": base_ts.strftime("%d/%m/%Y %H:%M:%S"),
                 "Dst Port": rng.choice([80, 443, 53, 22, 123], n),
                 "Protocol": rng.choice([6, 17], n),
                 "Flow Duration": rng.uniform(100, 5e6, n),
@@ -79,12 +84,21 @@ def _make_mock_cic_df(labels: list[str], n: int = 80, ids2018_style: bool = Fals
                 "Tot Bwd Pkts": rng.integers(0, 50, n),
                 "TotLen Fwd Pkts": rng.integers(0, 20000, n),
                 "TotLen Bwd Pkts": rng.integers(0, 30000, n),
+                "Fwd Pkt Len Max": rng.uniform(40, 1460, n),
                 "Fwd Pkt Len Mean": rng.uniform(0, 600, n),
+                "Fwd Pkt Len Std": rng.uniform(0, 250, n),
                 "Bwd Pkt Len Mean": rng.uniform(0, 800, n),
+                "Bwd Pkt Len Std": rng.uniform(0, 300, n),
+                "Pkt Len Max": rng.uniform(40, 1500, n),
+                "Pkt Len Min": rng.uniform(0, 60, n),
+                "Pkt Len Std": rng.uniform(0, 400, n),
+                "Pkt Len Var": rng.uniform(0, 50000, n),
                 "Flow Byts/s": rng.uniform(10, 1e7, n),
                 "Flow Pkts/s": rng.uniform(1, 1e5, n),
                 "Flow IAT Mean": rng.uniform(10, 50000, n),
                 "Flow IAT Std": rng.uniform(0, 20000, n),
+                "Flow IAT Max": rng.uniform(100, 90000, n),
+                "Flow IAT Min": rng.uniform(0, 50, n),
                 "Fwd Header Len": rng.integers(20, 1000, n),
                 "Bwd Header Len": rng.integers(0, 1000, n),
                 "SYN Flag Cnt": rng.integers(0, 4, n),
@@ -93,16 +107,23 @@ def _make_mock_cic_df(labels: list[str], n: int = 80, ids2018_style: bool = Fals
                 "RST Flag Cnt": rng.integers(0, 2, n),
                 "PSH Flag Cnt": rng.integers(0, 5, n),
                 "URG Flag Cnt": rng.integers(0, 1, n),
-                "Pkt Len Var": rng.uniform(0, 50000, n),
+                "Init Fwd Win Byts": rng.choice([-1, 8192, 65535], n),
+                "Init Bwd Win Byts": rng.choice([-1, 8192, 65535], n),
+                "Fwd Seg Size Min": rng.choice([20, 32], n),
                 "Subflow Fwd Pkts": rng.integers(1, 50, n),
                 "Subflow Bwd Pkts": rng.integers(0, 50, n),
                 "Down/Up Ratio": rng.uniform(0, 4, n),
                 "Active Mean": rng.uniform(0, 1e5, n),
+                "Idle Mean": rng.uniform(0, 5e5, n),
                 "Label": [labels[i % len(labels)] for i in range(n)],
             }
         )
     return pd.DataFrame(
         {
+            "Timestamp": base_ts.strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "Source IP": [f"10.0.0.{(i % 5) + 1}" for i in range(n)],
+            "Destination IP": [f"192.168.1.{(i % 3) + 1}" for i in range(n)],
+            "Source Port": rng.integers(1024, 65535, n),
             "Flow Duration": rng.uniform(100, 5e6, n),
             "Protocol": rng.choice([6, 17], n),
             "Destination Port": rng.choice([80, 443, 53, 22, 123], n),
@@ -110,12 +131,21 @@ def _make_mock_cic_df(labels: list[str], n: int = 80, ids2018_style: bool = Fals
             "Total Backward Packets": rng.integers(0, 50, n),
             "Total Length of Fwd Packets": rng.integers(0, 20000, n),
             "Total Length of Bwd Packets": rng.integers(0, 30000, n),
+            "Fwd Packet Length Max": rng.uniform(40, 1460, n),
             "Fwd Packet Length Mean": rng.uniform(0, 600, n),
+            "Fwd Packet Length Std": rng.uniform(0, 250, n),
             "Bwd Packet Length Mean": rng.uniform(0, 800, n),
+            "Bwd Packet Length Std": rng.uniform(0, 300, n),
+            "Max Packet Length": rng.uniform(40, 1500, n),
+            "Min Packet Length": rng.uniform(0, 60, n),
+            "Packet Length Std": rng.uniform(0, 400, n),
+            "Packet Length Variance": rng.uniform(0, 50000, n),
             "Flow Bytes/s": rng.uniform(10, 1e7, n),
             "Flow Packets/s": rng.uniform(1, 1e5, n),
             "Flow IAT Mean": rng.uniform(10, 50000, n),
             "Flow IAT Std": rng.uniform(0, 20000, n),
+            "Flow IAT Max": rng.uniform(100, 90000, n),
+            "Flow IAT Min": rng.uniform(0, 50, n),
             "Fwd Header Length": rng.integers(20, 1000, n),
             "Bwd Header Length": rng.integers(0, 1000, n),
             "SYN Flag Count": rng.integers(0, 4, n),
@@ -124,24 +154,26 @@ def _make_mock_cic_df(labels: list[str], n: int = 80, ids2018_style: bool = Fals
             "RST Flag Count": rng.integers(0, 2, n),
             "PSH Flag Count": rng.integers(0, 5, n),
             "URG Flag Count": rng.integers(0, 1, n),
-            "Packet Length Variance": rng.uniform(0, 50000, n),
+            "Init_Win_bytes_forward": rng.choice([-1, 8192, 65535], n),
+            "Init_Win_bytes_backward": rng.choice([-1, 8192, 65535], n),
+            "min_seg_size_forward": rng.choice([20, 32], n),
             "Subflow Fwd Packets": rng.integers(1, 50, n),
             "Subflow Bwd Packets": rng.integers(0, 50, n),
             "Down/Up Ratio": rng.uniform(0, 4, n),
             "Active Mean": rng.uniform(0, 1e5, n),
+            "Idle Mean": rng.uniform(0, 5e5, n),
             "Label": [labels[i % len(labels)] for i in range(n)],
         }
     )
 
 
-def test_all_adapters_streaming_zip_and_fusion(tmp_path: Path) -> None:
-    """验证 UNSW-NB15、CIC-DDoS2019(双日 Zip)、CIC-IDS-2018(流式 Zip+重复表头清洗)、CIC-IDS2017 全适配器。"""
+def test_all_adapters_76dim_zero_collision_and_fusion(tmp_path: Path) -> None:
+    """验证 4 套数据集 76 维零碰撞映射、原生 NaN 语义、时间窗上下文与紧凑缓存往返。"""
     unsw_dir = tmp_path / "unsw"
     unsw_dir.mkdir()
     _make_mock_unsw_csv(unsw_dir / "UNSW_NB15_training-set.csv", n=120)
     _make_mock_unsw_csv(unsw_dir / "UNSW_NB15_testing-set.csv", n=60)
 
-    # 模拟 CIC-DDoS2019 官方双日 Zip 归档
     ddos_dir = tmp_path / "ddos"
     ddos_dir.mkdir()
     df_ddos_tr = _make_mock_cic_df(["BENIGN", "DrDoS_DNS", "DrDoS_NTP", "Syn", "WebDDoS"], n=100)
@@ -151,7 +183,6 @@ def test_all_adapters_streaming_zip_and_fusion(tmp_path: Path) -> None:
     with zipfile.ZipFile(ddos_dir / "CSV-03-11.zip", "w") as zf:
         zf.writestr("03-11/UDP.csv", df_ddos_te.to_csv(index=False))
 
-    # 模拟 CIC-IDS-2018 archive.zip（包含正文中嵌入的重复表头行 Label == 'Label'）
     ids18_dir = tmp_path / "ids18"
     ids18_dir.mkdir()
     df_18 = _make_mock_cic_df(
@@ -161,16 +192,15 @@ def test_all_adapters_streaming_zip_and_fusion(tmp_path: Path) -> None:
     )
     csv_text_18 = df_18.to_csv(index=False)
     header_line = csv_text_18.splitlines()[0]
-    csv_text_18 = csv_text_18 + header_line + "\n"  # 注入一行脏表头验证自动过滤
+    csv_text_18 = csv_text_18 + header_line + "\n"
     with zipfile.ZipFile(ids18_dir / "archive.zip", "w") as zf:
         zf.writestr("02-22-2018.csv", csv_text_18)
 
-    # 模拟 CIC-IDS2017 Parquet
     ids17_dir = tmp_path / "ids17"
     ids17_dir.mkdir()
-    _make_mock_cic_df(["BENIGN", "Web Attack - SQL Injection", "SSH-Patator", "Bot", "PortScan"], n=100).to_parquet(
-        ids17_dir / "sample.parquet", index=False
-    )
+    _make_mock_cic_df(
+        ["BENIGN", "Web Attack - SQL Injection", "SSH-Patator", "Bot", "PortScan"], n=100
+    ).to_parquet(ids17_dir / "sample.parquet", index=False)
 
     b_unsw = UnswNb15Adapter().load(unsw_dir, mode="canonical")
     b_unsw_native = UnswNb15Adapter().load(unsw_dir, mode="native")
@@ -178,11 +208,34 @@ def test_all_adapters_streaming_zip_and_fusion(tmp_path: Path) -> None:
     b_ids18 = CicIds2018Adapter().load(ids18_dir, mode="canonical")
     b_ids17 = CicIds2017Adapter().load(ids17_dir, mode="canonical")
 
-    assert b_unsw.num_features == CANONICAL_FEATURE_DIM
+    assert b_unsw.num_features == CANONICAL_FEATURE_DIM == 76
     assert b_unsw_native.num_features > 25
     assert b_ddos.num_features == CANONICAL_FEATURE_DIM
     assert b_ids18.num_features == CANONICAL_FEATURE_DIM
     assert b_ids17.num_features == CANONICAL_FEATURE_DIM
+
+    # 关键零碰撞校验：UNSW 的 src_port_norm(4)/dst_port_norm(5) 应为 NaN，src_ttl(59)/ct_state_ttl(68) 应非 NaN
+    idx_src_port = CANONICAL_FEATURES.index("src_port_norm")
+    idx_dst_port = CANONICAL_FEATURES.index("dst_port_norm")
+    idx_src_ttl = CANONICAL_FEATURES.index("src_ttl")
+    idx_ct_state_ttl = CANONICAL_FEATURES.index("ct_state_ttl")
+    idx_pkt_len_std = CANONICAL_FEATURES.index("pkt_len_std")
+    idx_win2s_dst = CANONICAL_FEATURES.index("win2s_dst_conn_cnt")
+    idx_fanout = CANONICAL_FEATURES.index("win10s_inductive_host_fanout")
+
+    assert np.all(np.isnan(b_unsw.x_train[:, idx_src_port]))
+    assert np.all(np.isnan(b_unsw.x_train[:, idx_dst_port]))
+    assert np.all(np.isfinite(b_unsw.x_train[:, idx_src_ttl]))
+    assert np.all(np.isfinite(b_unsw.x_train[:, idx_ct_state_ttl]))
+
+    # 关键零碰撞校验：CIC-IDS-2018 缺 src_port/src_ttl 应为 NaN，pkt_len_std 与 2s 并发密度应非 NaN
+    assert np.all(np.isnan(b_ids18.x_train[:, idx_src_port]))
+    assert np.all(np.isnan(b_ids18.x_train[:, idx_src_ttl]))
+    assert np.all(np.isfinite(b_ids18.x_train[:, idx_pkt_len_std]))
+    assert np.all(np.isfinite(b_ids18.x_train[:, idx_win2s_dst]))
+
+    # CIC-DDoS2019 含 IP 与 Timestamp，应计算出真实的 10s 归纳主机扇出
+    assert np.all(np.isfinite(b_ddos.x_train[:, idx_fanout]))
 
     ids18_classes = set(b_ids18.y_train.tolist()) | set(b_ids18.y_test.tolist())
     assert CLASS_TO_ID["WebAttack"] in ids18_classes
@@ -190,12 +243,12 @@ def test_all_adapters_streaming_zip_and_fusion(tmp_path: Path) -> None:
     assert CLASS_TO_ID["Exploits"] in ids18_classes
     assert CLASS_TO_ID["Malware_Bot"] in ids18_classes
 
-    # 验证紧凑 NPZ 压缩缓存往返一致
+    # 验证紧凑 NPZ 压缩缓存往返（含原生 NaN）完全一致
     npz_path = save_processed_bundle_npz(b_ids18, tmp_path / "ids18.npz")
     reloaded = load_processed_bundle_npz(npz_path)
-    assert np.allclose(b_ids18.x_train, reloaded.x_train)
+    assert np.allclose(b_ids18.x_train, reloaded.x_train, equal_nan=True)
     assert np.array_equal(b_ids18.y_test, reloaded.y_test)
 
     combined = combine_canonical_bundles([b_unsw, b_ddos, b_ids18])
     assert combined.num_features == CANONICAL_FEATURE_DIM
-    assert np.all(np.isfinite(combined.x_train))
+    assert not np.any(np.isinf(combined.x_train))

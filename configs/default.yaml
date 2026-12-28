@@ -1,66 +1,105 @@
 # =============================================================================
-# NIDS v1.0 核心系统配置
-# 架构: Zeek 6/7/8 遥测 -> C++20 滑动窗口特征聚合 & AFCM++ -> PyTorch AFCM-MoE -> ONNX
+# NIDS v2.0 核心系统配置 (重构版方案 B: Deep-DFC Hybrid Cascade)
+# 架构: Zeek 7/8 (JA4/QUIC/DoH) -> C++20 76维零碰撞与归纳图谱 ->
+#       Stage-0 极速早退 -> LightGBM/CatBoost + PLR-TabM + Deep-DFC + Temporal-SSM ->
+#       Split Conformal 零日护栏 + TreeSHAP + MITRE ATT&CK
 # =============================================================================
 
 project:
-  name: "NIDS-AFCM-MoE"
-  version: "1.0.0"
+  name: "NIDS-Deep-DFC-Hybrid"
+  version: "2.0.0"
+  engine: "deep_dfc_cascade" # deep_dfc_cascade (v2.0) | afcm_moe (v1.0)
   seed: 42
   device: "auto" # auto | cuda | cpu
 
 features:
-  # 统一 52 维跨数据集 / Zeek 原生规范特征体系
-  mode: "canonical" # canonical (52 features) | native
+  # 统一 76 维零碰撞规范特征体系（原生 NaN + 缺失掩码）
+  mode: "canonical" # canonical (76 features) | native
   log1p_skew_threshold: 2.0
   clip_quantile_low: 0.0005
   clip_quantile_high: 0.9995
   scaler: "robust" # robust | quantile | standard
 
+v2:
+  # Stage-0 极速早退快筛闸门 (< 10 us，抵御 10G+ DDoS 反制洪泛)
+  stage0_n_estimators: 90
+  stage0_num_leaves: 31
+  stage0_target_recall: 0.996
+
+  # Stage-1A 原生 NaN 异构树分支 (LightGBM + CatBoost)
+  lgbm_n_estimators: 450
+  lgbm_num_leaves: 63
+  lgbm_learning_rate: 0.05
+  use_catboost: true
+  catboost_iterations: 500
+  catboost_depth: 6
+  catboost_learning_rate: 0.07
+
+  # Stage-1B 深度分支 (PLR-TabM + Selective-SSM + Deep-DFC 可微双池模糊原型)
+  tabm_hidden_dim: 192
+  tabm_num_blocks: 3
+  tabm_ensemble_size: 8
+  plr_num_frequencies: 8
+  ssm_d_model: 64
+  ssm_d_state: 16
+  metric_dim: 64
+  num_benign_prototypes: 6
+  num_attack_prototypes: 12
+  dropout: 0.15
+
+  # 深度分支训练超参
+  deep_epochs: 28
+  deep_batch_size: 1024
+  deep_learning_rate: 1.5e-3
+  tabm_member_loss_weight: 0.35
+  dfc_loss_weight: 0.25
+
+  # Split Conformal 零日护栏 & 防投毒在线 EMA 正常原型自适应
+  conformal_alpha: 0.05
+  enable_online_ema: false
+  ema_decay: 0.005
+  ema_min_benign_prob: 0.985
+  ema_max_anchor_drift: 0.45
+
 afcm:
-  # Stage I: 核自适应模糊 C 均值聚类 (AFCM++)
-  num_clusters: 8          # 8 个高维模糊子空间，覆盖现代多攻击流量拓扑
-  fuzziness: 1.8           # 模糊系数 m > 1（1.6~2.0 在高维流特征上避免隶属度坍缩）
+  # v1.0 兼容配置段
+  num_clusters: 8
+  fuzziness: 1.8
   max_iter: 150
-  epsilon: 1.0e-5          # L_inf 隶属度收敛阈值
-  beta_strategy: "median"  # median (中位数核带宽，抗极端异常值) | variance (经典方差倒数)
-  init_method: "kmeans++"  # kmeans++ | random
-  sample_size: 80000       # 超大数据集拟合聚类的最大子样本量
+  epsilon: 1.0e-5
+  beta_strategy: "median"
+  init_method: "kmeans++"
+  sample_size: 80000
   use_cpp_accelerator: true
 
 model:
-  # Stage II: 每个 AFCM 模糊簇对应的残差通道注意力专家网络 (SE-ResMLP)
   expert_hidden_dim: 192
   expert_num_blocks: 3
   expert_dropout: 0.20
-  # Stage III: 动态模糊门控元融合网络 + 未知攻击 (Zero-Day/OOD) 检测头
   fusion_hidden_dim: 128
   fusion_dropout: 0.15
   use_global_skip: true
   use_soft_cluster_weighting: true
 
 training:
-  # 深度学习训练超参（AdamW + 余弦退火 + Focal Loss + FP16 AMP）
   expert_epochs: 25
   fusion_epochs: 25
   batch_size: 1024
   learning_rate: 1.5e-3
   weight_decay: 1.0e-4
-  focal_gamma: 2.0         # Focal Loss 聚焦难分样本与稀缺攻击（WebAttack/Shellcode/Worms）
+  focal_gamma: 2.0
   label_smoothing: 0.03
   early_stopping_patience: 6
-  use_amp: true            # CUDA FP16 混合精度加速
+  use_amp: true
   val_split: 0.15
 
 ood:
-  # 零日 / 分布外未知攻击异常感知配置
   enabled: true
   percentile_threshold: 99.0
-  entropy_weight: 0.5
-  kernel_distance_weight: 0.5
+  entropy_weight: 0.35
+  kernel_distance_weight: 0.65
 
 runtime:
-  # 实时流检测与 API 告警服务配置
   host: "127.0.0.1"
   port: 8088
   zeek_log_dir: "logs/zeek"
@@ -68,3 +107,6 @@ runtime:
   alert_confidence_threshold: 0.55
   batch_flush_interval_ms: 100
   max_alert_history: 2000
+  enable_early_exit: true
+  enable_treeshap: true
+  enable_drift_monitor: true

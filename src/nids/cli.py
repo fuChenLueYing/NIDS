@@ -1,4 +1,4 @@
-"""NIDS v1.0 统一命令行工具 (`nids`)。"""
+"""NIDS v2.0 统一命令行工具 (`nids`)。"""
 
 from __future__ import annotations
 
@@ -25,11 +25,11 @@ from nids.datasets import (
 from nids.runtime.api import create_app
 from nids.runtime.detector import RealtimeNidsDetector
 from nids.runtime.stream import replay_zeek_jsonl
-from nids.training import AfcmMoeTrainer
+from nids.training import AfcmMoeTrainer, DeepDfcCascadeTrainer
 
 app = typer.Typer(
     name="nids",
-    help="NIDS v1.0 — AFCM-MoE + Zeek + C++20 网络入侵检测系统",
+    help="NIDS v2.0 — Deep-DFC Hybrid Cascade + Zeek 7/8 + C++20 网络入侵检测系统",
     no_args_is_help=True,
 )
 console = Console()
@@ -82,14 +82,19 @@ def train(
     ),
     mode: Literal["canonical", "native"] = typer.Option(
         "canonical",
-        help="特征空间模式: canonical (统一 52 维 Zeek 特征) | native (单数据集原生特征)",
+        help="特征空间模式: canonical (统一 76 维零碰撞特征) | native (单数据集原生特征)",
+    ),
+    engine: Literal["deep_dfc_cascade", "afcm_moe"] = typer.Option(
+        "deep_dfc_cascade",
+        help="核心算法引擎: deep_dfc_cascade (v2.0 重构版方案B) | afcm_moe (v1.0 基线)",
     ),
     config_path: str = typer.Option("configs/default.yaml", help="YAML 配置文件路径"),
     save_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型与 ONNX 保存目录"),
     max_samples: int | None = typer.Option(None, help="每个 split 的最大抽样数"),
 ) -> None:
-    """执行三阶段 AFCM-MoE GPU 训练、测试评测与单图 ONNX 导出。"""
+    """执行 NIDS v2.0 (Deep-DFC Hybrid Cascade) 或 v1.0 (AFCM-MoE) GPU 训练、校准与 ONNX 导出。"""
     cfg = load_config(config_path)
+    cfg.project.engine = engine
 
     if dataset == "synthetic":
         bundle = build_synthetic_bundle(num_records=max_samples or 4000, seed=cfg.project.seed)
@@ -122,11 +127,22 @@ def train(
     else:
         bundle = _load_or_cache(dataset, mode, data_dir, max_samples, cfg.project.seed)
 
-    trainer = AfcmMoeTrainer(cfg)
-    artifacts = trainer.fit_and_evaluate(bundle, save_dir=save_dir, export_onnx=True)
-    r = artifacts.eval_report
+    if engine == "deep_dfc_cascade":
+        artifacts = DeepDfcCascadeTrainer(cfg).fit_and_evaluate(
+            bundle, save_dir=save_dir, export_onnx=True
+        )
+        r = artifacts.eval_report
+        r_fast = artifacts.eval_report_early_exit
+        title = f"NIDS v2.0 Deep-DFC Hybrid Cascade 评估结果 ({bundle.dataset_name})"
+        elapsed_sec = artifacts.train_seconds
+    else:
+        v1_art = AfcmMoeTrainer(cfg).fit_and_evaluate(bundle, save_dir=save_dir, export_onnx=True)
+        r = v1_art.eval_report
+        r_fast = None
+        title = f"NIDS v1.0 AFCM-MoE 评估结果 ({bundle.dataset_name})"
+        elapsed_sec = v1_art.train_wall_sec
 
-    table = Table(title=f"NIDS v1.0 评估结果 ({bundle.dataset_name})")
+    table = Table(title=title)
     table.add_column("指标", style="cyan")
     table.add_column("数值", style="bold green")
     table.add_row("准确率 (Accuracy)", f"{r.accuracy * 100:.2f}%")
@@ -135,8 +151,13 @@ def train(
     table.add_row("攻击检出率 (Binary DR)", f"{r.binary_detection_rate * 100:.2f}%")
     table.add_row("误报率 (Binary FPR)", f"{r.binary_false_positive_rate * 100:.2f}%")
     table.add_row("ROC-AUC / PR-AUC", f"{r.binary_roc_auc:.4f} / {r.binary_pr_auc:.4f}")
-    table.add_row("吞吐量 (Flows/s)", f"{r.throughput_flows_per_sec:,.0f} flows/s")
-    table.add_row("训练总耗时", f"{artifacts.train_wall_sec:.2f} s")
+    table.add_row("全量推理吞吐 (Flows/s)", f"{r.throughput_flows_per_sec:,.0f} flows/s")
+    if r_fast is not None:
+        table.add_row(
+            "Stage-0 早退加速模式",
+            f"Macro-F1 {r_fast.macro_f1 * 100:.2f}% | {r_fast.throughput_flows_per_sec:,.0f} flows/s",
+        )
+    table.add_row("训练总耗时", f"{elapsed_sec:.2f} s")
     console.print(table)
 
 
@@ -147,7 +168,7 @@ def replay(
     alert_log: str = typer.Option("logs/alerts.ecs.jsonl", help="ECS 告警输出文件"),
     generate_demo: bool = typer.Option(False, help="若输入文件不存在则自动生成仿真 Zeek 日志"),
 ) -> None:
-    """回放 Zeek JSONL 流量日志并生成 ECS 威胁告警。"""
+    """回放 Zeek JSONL 流量日志并生成含 TreeSHAP 与 MITRE ATT&CK 的 ECS 威胁告警。"""
     src = Path(input_file)
     if not src.exists() and generate_demo:
         write_sample_zeek_jsonl(src, num_records=500)
@@ -164,9 +185,9 @@ def serve(
     host: str = typer.Option("127.0.0.1", help="监听地址"),
     port: int = typer.Option(8088, help="监听端口"),
 ) -> None:
-    """启动 FastAPI 实时入侵检测 API 与 Web SOC 监控看板。"""
+    """启动 FastAPI 实时入侵检测 API 与 Web SOC v2.0 监控看板。"""
     api_app = create_app(model_dir=model_dir)
-    console.print(f"[bold green]NIDS v1.0 SOC 看板已启动: http://{host}:{port}[/bold green]")
+    console.print(f"[bold green]NIDS v2.0 SOC 看板已启动: http://{host}:{port}[/bold green]")
     uvicorn.run(api_app, host=host, port=port, log_level="info")
 
 

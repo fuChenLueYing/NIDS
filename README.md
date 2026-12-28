@@ -1,52 +1,55 @@
-# NIDS v1.0 — 基于 Zeek、C++20 与 AFCM-MoE 的现代网络入侵检测系统
+# NIDS v2.0 — 基于 Deep-DFC 深度模糊原型与异构双范式级联的现代网络入侵检测系统
 
-[![Version](https://img.shields.io/badge/Release-v1.0.0-0ea5e9.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Version](https://img.shields.io/badge/Release-v2.0.0-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Architecture](https://img.shields.io/badge/Engine-Deep--DFC%20Hybrid%20Cascade-6366f1.svg)](docs/ARCHITECTURE.md)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20CMake-00599C.svg)](CMakeLists.txt)
-[![Python](https://img.shields.io/badge/Python-3.12%20%2F%20PyTorch%20CUDA-EE4C2C.svg)](pyproject.toml)
-[![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8%20JSON-0A9396.svg)](zeek/scripts/nids_features.zeek)
-[![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/onnx_export.py)
+[![Python](https://img.shields.io/badge/Python-3.12%20%2F%20PyTorch%20%2B%20GBDT-EE4C2C.svg)](pyproject.toml)
+[![Zeek](https://img.shields.io/badge/Sensor-Zeek%207%2F8%20JA4%2B%20%2F%20QUIC-0A9396.svg)](zeek/scripts/nids_features.zeek)
+[![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/deep_dfc_net.py)
 
-**NIDS v1.0** 是一款面向现代高速网络环境的混合式网络入侵检测系统（Network Intrusion Detection System）。系统采用 **Zeek 6/7/8 结构化流量遥测 + C++20 高性能特征聚合与核模糊聚类引擎 + PyTorch 三阶段 AFCM-MoE 深度学习模型 + 单图 ONNX Runtime 生产推理 + FastAPI/WebSocket SOC 实时看板** 架构，覆盖现代主流 10 大网络威胁类别与零日分布外（OOD）未知威胁感知。
-
----
-
-## 核心技术特性（v1.0.0）
-
-1. **Zeek 6/7/8 多维流量遥测套件** ([zeek/](zeek/))
-   - 符合标准 `zkg` 包规范，通过 [nids_features.zeek](zeek/scripts/nids_features.zeek) 直接输出结构化 JSONL 流量特征流；
-   - 涵盖 L3/L4 连接与传输特征、**TLS / DNS / HTTP L7 应用层深度元数据与香农熵**，以及基于 `&create_expire` 过期表的 $O(1)$ 实时滑动窗口统计；
-   - 提供 [docker-compose.yml](docker-compose.yml) 实现 Zeek 传感器与检测引擎一键容器化部署。
-
-2. **统一 52 维规范特征空间与多数据集适配框架** ([schema.py](src/nids/features/schema.py), [datasets/](src/nids/datasets/))
-   - 构建覆盖基础流与传输层、流量体量与双向不对称、速率/IAT 时序突发、TCP 细粒度标志位、L7 应用层上下文、滑动窗口行为图谱 6 大特征家族的 **52 维规范特征体系**；
-   - 原生支持 **UNSW-NB15**、**CIC-DDoS2019**、**CSE-CIC-IDS2018**（及可选 CIC-IDS2017）无缝映射至同一特征空间与 **10 大统一威胁分类法**，并支持从原始 `.zip` 归档零落盘流式提取，极大节省磁盘空间。
-
-3. **跨平台 C++20 高速核心引擎** ([cpp/](cpp/))
-   - **AFCM++ 核自适应模糊聚类引擎** ([afcm.cpp](cpp/src/afcm.cpp))：动态连续内存布局、K-Means++ 启发式初始化、鲁棒中位数核带宽 $\beta$、防相消 `-expm1` 高斯核计算、防溢出缩放与 OpenMP 并行加速，实测 52 维 8 簇推理吞吐达 **714.6 万流/秒**；
-   - **O(1) 实时流特征聚合器** ([feature_aggregator.cpp](cpp/src/feature_aggregator.cpp))：使用滑动时间队列与哈希引用计数实时计算 52 维特征，吞吐达 **33,825 流/秒**，与 Python 端数值相对误差低至 $4.6 \times 10^{-8}$；
-   - 提供标准跨平台 [CMakeLists.txt](CMakeLists.txt) 与 [CMakePresets.json](CMakePresets.json)，支持 Windows MSVC 与 Linux GCC/Clang 编译及 CTest 自动化验证。
-
-4. **三阶段 AFCM-MoE 深度学习检测引擎与单图 ONNX 部署** ([models/](src/nids/models/))
-   - **Stage I（AFCM++ 核模糊聚类层）**：计算样本在 8 个模糊子空间中的软隶属度向量 $\mathbf{u}(\mathbf{x})$ 与高斯核距离 $\mathbf{D}_K(\mathbf{x})$；
-   - **Stage II（SE-ResMLP 残差通道注意力专家集群）**：为每个模糊子空间训练独立深度残差特征注意力专家，结合软模糊加权 **Class-Balanced Focal Loss**、标签平滑、AdamW、余弦退火与 FP16 AMP 混合精度训练；
-   - **Stage III（动态模糊门控元融合 + 零日 OOD 检测）**：在模糊加权集成之上引入上下文动态门控修正，并融合最小高斯核距离与预测香农熵校准零日/未知攻击告警阈值；
-   - **单图 ONNX 生产导出**：将 Stage I~III 完整打包为仅 **9.21 MB** 的 `nids_afcm_moe.onnx`，与 PyTorch 输出最大绝对偏差仅 $1.19 \times 10^{-7} \sim 3.58 \times 10^{-7}$。
-
-5. **实时流检测服务与现代 SOC 监控看板** ([runtime/](src/nids/runtime/), [index.html](src/nids/web/index.html))
-   - 基于 FastAPI + WebSocket 提供实时 REST 检测接口、WebSocket 告警推送、Elastic Common Schema (ECS) 标准告警落盘以及内置暗色 SOC 实时监控面板。
+**NIDS v2.0** 是一款面向 2026+ 真实高速加密网络与云原生实战环境打造的下一代网络入侵检测系统。系统在 v1.0（`AFCM-MoE`）基础上实现全方位代际重构：保留模糊聚类核心哲学并彻底重构底层算法为 **端到端可微双池深度度量模糊原型 (`Deep-DFC`)**，融合 **Zeek 7/8 `JA4+/QUIC/DoH` 加密遥测 + C++20 76 维零碰撞特征与 10s 无身份归纳主机图谱 + Stage-0 极速早退 + 原生 `NaN` `LightGBM/CatBoost` + `PLR-TabM` (ICLR 2025) + 线性 `Selective-SSM` + `Split Conformal` 零日护栏 + 毫秒级 `TreeSHAP` + `MITRE ATT&CK` + SOC v2.0 实时态势看板**。
 
 ---
 
-## v1.0 真实数据集基准实测表现（RTX 3060 GPU，累计 959,477 条流量）
+## 核心技术突破（v2.0.0）
 
-| 评测集 | 测试样本量 | Accuracy | Macro-F1 | Weighted-F1 | 攻击检出率 (DR) | 误报率 (FPR) | ROC-AUC | PR-AUC |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **UNSW-NB15**（9 类攻击） | 82,332 | 77.15% | 49.53% | 77.54% | 96.32% | 22.56% | **0.9767** | **0.9834** |
-| **CIC-DDoS2019**（01-12→03-11 跨天测试） | 161,449 | **99.43%** | **99.14%** | **99.43%** | **99.98%** | **2.62%** | **0.9999** | **1.0000** |
-| **CSE-CIC-IDS2018**（10 天全谱系） | 84,496 | **92.13%** | **79.58%** | **90.58%** | 88.58% | **1.04%** | **0.9774** | **0.9786** |
-| **三库联合生产模型**（10 大统一威胁类） | 328,277 | **88.29%** | **71.92%** | **88.92%** | **91.86%** | 9.11% | **0.9754** | **0.9876** |
+1. **76 维零碰撞规范特征体系 + 原生 `NaN` / 缺失掩码双模态预处理** ([schema.py](src/nids/features/schema.py), [preprocessor.py](src/nids/features/preprocessor.py))
+   - 彻底消除跨库槽位冲突，不同传感器/数据集缺失字段严格保留 IEEE 754 `NaN`；
+   - 完整覆盖包长分布、IAT 动力学、`sttl/dttl`、实测 `tcp_rtt_ms`、初始 TCP 窗口、`Fwd Seg Size Min`、Active/Idle、`ct_state_ttl` 与真实 2s/10s 时间戳并发上下文；
+   - 双模态零泄漏输出：GBDT 原生学习最优 `NaN` 路由，深度分支显式融合二值缺失掩码。
 
-详尽逐类精确率/召回率/F1、混淆矩阵及吞吐压测请见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。
+2. **Zeek 6/7/8 全加密遥测与 C++20 无身份归纳主机图谱** ([zeek/](zeek/), [cpp/](cpp/))
+   - [nids_features.zeek](zeek/scripts/nids_features.zeek) 原生采集 **TLS 1.3 `JA4 / JA4S` 抗乱序握手指纹**、**`QUIC (HTTP/3)`**、**`DoH` 隐蔽隧道启发式**与精确 TCP 握手 RTT；
+   - C++20 [feature_aggregator.cpp](cpp/src/feature_aggregator.cpp) 均摊 $O(1)$ 实时维护 2s 突发窗口 + **10s 无 IP 身份泄漏归纳主机图谱**（源出度 + 目的入度），与 Python 端 76 维含 `NaN` 逐位严格等价。
+
+3. **核心算法重构：`Deep-DFC` 可微双池模糊原型 + 异构双范式级联** ([models/](src/nids/models/))
+   - **Stage 0（`< 10 µs` 极速早退闸门）**：轻量 `LightGBM` 快筛明确正常流量，抵御 10G+ DDoS 反制洪泛；
+   - **Stage 1A（原生 `NaN` 异构双树）**：`LightGBM` + `CatBoost` 精准拟合网络协议硬边界与跨库缺失；
+   - **Stage 1B（端到端 `DeepDfcNeuralBranch`，单图导出 `deep_dfc.onnx`）**：整合 **`PLR-TabM`（ICLR 2025）** 参数共享集成、跨 7 大特征家族双向线性 **`Selective-SSM`** 与 **`Deep-DFC` 双池 Student-t 模糊原型**（6 正常业务原型 + 12 攻击原型 + 防坍缩分离正则）；
+   - **四重防投毒在线无标注 EMA 原型自适应**：抵抗跨网段冷启动与业务概念漂移（压测对 1,000 条攻击样本实现 **100% 投毒拦截**），支持 API 一键开关与锚点回滚。
+
+4. **实战安全运营闭环（Zero-Day + Explainable SOC v2.0）** ([runtime/](src/nids/runtime/), [index.html](src/nids/web/index.html))
+   - **Split Conformal Prediction**：分布无关有限样本误差界 $\alpha$，对未知分布外样本主动触发 `ZeroDay_Abstain` 安全拒识；
+   - **毫秒级 `TreeSHAP` + `Deep-DFC` 原型偏离证据 + `MITRE ATT&CK v15+`**：仅对告警流按需归因，在 SOC v2.0 看板点击告警即可查看 Top-5 驱动特征与战术建议；
+   - **在线概念漂移监测**：实时计算关键特征 **PSI** 与双子窗 **ADWIN** 拒识率突变预警。
+
+---
+
+## v2.0 vs v1.0 真实数据集权威实测对比（RTX 3060 GPU，943,750 条真实流）
+
+| 评测集 | 版本 | Accuracy | Macro-F1 | Weighted-F1 | 攻击检出率 (DR) | 误报率 (FPR) | ROC-AUC | 核心亮点 |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **CIC-DDoS2019** (01-12→03-11 跨天) | v1.0 | 99.43% | 99.14% | 99.43% | 99.98% | 2.62% | 0.9999 | — |
+| | **v2.0** | **99.88%** | **99.78%** | **99.88%** | **99.98%** | **0.64%** | **1.0000** | **误报率暴降 4.1× (-75.6%)** |
+| **CSE-CIC-IDS2018** (全 10 天混合) | v1.0 | 92.13% | 79.58% | 90.58% | 88.58% | 1.04% | 0.9774 | — |
+| | **v2.0** | **93.30%** | **87.20%** | **92.70%** | **91.57%** | 2.10% | **0.9883** | **`WebAttack` F1 +20.8%，`Infiltration` 召回 2.29×，早退 1.46× 零损** |
+| **UNSW-NB15** (官方分割) | v1.0 | 77.15% | 49.53% | 77.54% | 96.32% | 22.56% | 0.9767 | — |
+| | **v2.0** | 75.89% | **52.64%** | **78.40%** | **98.12%** | 26.37% | **0.9824** | **`DoS_DDoS` F1 2.25×，漏报率砍半** |
+| **三库联合 10 类模型** (94.3 万流) | v1.0 | 88.29% | 71.92% | 88.92% | 91.86% | 9.11% | 0.9754 | — |
+| | **v2.0** | **91.35%** | **74.90%** | **92.42%** | **98.07%** | 11.91% | **0.9948** | **DR +6.21%（漏报降 76%），`WebAttack` F1 94.27%，训练快 24.7%** |
+
+- **对抗微扰鲁棒性（±15% 包长/速率/IAT 扰动）**：融合引擎检出率仅微降 `0.15%`（`98.08% → 97.93%`），其中 `Deep-DFC` 平滑流形 (`97.98%`) 反超纯 `LightGBM` (`97.78%`)。
+- 详尽对比分析、分支消融与压测数据请见 [docs/V2_VS_V1_COMPARISON.md](docs/V2_VS_V1_COMPARISON.md) 与 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。
 
 ---
 
@@ -55,23 +58,23 @@
 ```text
 NIDS/
 ├── CMakeLists.txt / CMakePresets.json   # 跨平台 CMake + C++20 / OpenMP 构建配置
-├── pyproject.toml                       # PEP 621 Python 包、Ruff、Mypy、Pytest 配置
-├── Dockerfile / docker-compose.yml      # Zeek 7 + NIDS 引擎一键容器编排
-├── .github/workflows/ci.yml             # C++20 (Windows/Ubuntu) + Python 自动化 CI
-├── configs/                             # 系统配置 (default.yaml) 与数据集定义 (datasets.yaml)
-├── cpp/                                 # C++20 核心引擎（AFCM++ OpenMP、O(1) 滑动窗聚合器、CTest）
-├── zeek/                                # Zeek 6/7/8 遥测脚本套件 (zkg 规范)
-├── src/nids/                            # Python 核心包（特征、多数据集适配、AFCM-MoE、ONNX、API/看板、CLI）
-├── tests/                               # Pytest 自动化测试套件（含 C++/Python 与 PyTorch/ONNX 对齐测试）
-├── artifacts/                           # v1.0 实测基准报告与检查点元数据
-└── docs/                                # 系统架构、实测基准报告与 Zeek 部署指南
+├── pyproject.toml                       # PEP 621 Python 包（PyTorch/LightGBM/CatBoost/SHAP/FastAPI/ONNX）
+├── Dockerfile / docker-compose.yml      # Zeek 7 + NIDS v2.0 一键容器编排
+├── .github/workflows/ci.yml             # C++20 (Windows/Ubuntu) + Python 全套 CI
+├── configs/                             # v2.0 系统配置 (default.yaml) 与数据集定义 (datasets.yaml)
+├── cpp/                                 # C++20 核心引擎（76 维零碰撞流聚合器、10s 归纳图谱、AFCM++、CTest）
+├── zeek/                                # Zeek 6/7/8 遥测套件 (JA4/JA4S、QUIC/DoH、TCP RTT、10s 归纳度数)
+├── src/nids/                            # Python 核心包（76 维特征、多库流式适配器、Deep-DFC Hybrid Cascade、Conformal/SHAP/Drift、SOC v2.0）
+├── tests/                               # 18 项 Pytest 自动化测试（含跨语言 76 维对齐、ONNX 精度、防投毒 EMA、Conformal/SHAP/API）
+├── artifacts/                           # v1.0 & v2.0 实测基准 JSON 报告与检查点元数据
+└── docs/                                # 架构原理、v2.0 vs v1.0 对比报告、基准报告与 Zeek 部署指南
 ```
 
 ---
 
 ## 快速开始
 
-### 1. 安装 Python 环境与核心包
+### 1. 安装环境与依赖
 ```bash
 python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
@@ -80,33 +83,36 @@ pip install torch --index-url https://download.pytorch.org/whl/cu126  # 或 CPU 
 pip install -e ".[dev]"
 ```
 
-### 2. 编译并测试 C++20 核心引擎（标准 CMake）
+### 2. 编译并验证 C++20 核心引擎（标准 CMake）
 ```bash
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DNIDS_BUILD_TESTS=ON
 cmake --build build/release --parallel
 ctest --test-dir build/release --output-on-failure
 ```
 
-### 3. 训练模型（支持合成快速验证 / 单库 / 三库联合）
+### 3. 训练 v2.0 Deep-DFC Hybrid Cascade 模型
 ```bash
-# 使用仿真 Zeek 流量快速端到端验证训练与 ONNX 导出
+# 使用仿真 Zeek 流量快速端到端验证（默认 v2.0 引擎）
 nids train --dataset synthetic --save-dir artifacts/checkpoints/demo
 
-# 使用本地数据集目录训练（支持 CSV / Parquet / 官方 Zip 流式读取）
+# 使用本地真实数据集目录训练（支持 CSV / Parquet / 官方 Zip 零落盘流式抽取）
 nids train --dataset unsw_nb15 --data-dir /path/to/unsw_nb15 --save-dir artifacts/checkpoints/unsw_nb15
 nids train --dataset combined --data-dir /path/to/datasets_root --save-dir artifacts/checkpoints/latest
+
+# 可选：指定 --engine afcm_moe 复现 v1.0 基线架构
+nids train --dataset synthetic --engine afcm_moe --save-dir artifacts/checkpoints/v1_demo
 ```
 
-### 4. 回放 Zeek JSONL 流量日志与启动 SOC 实时看板
+### 4. 回放 Zeek 流量与启动 SOC v2.0 实时监控看板
 ```bash
-# 回放 Zeek JSONL（--generate-demo 可在文件不存在时自动生成仿真多攻击日志）
+# 回放 Zeek JSONL 并生成含 TreeSHAP 与 MITRE ATT&CK 的 ECS 告警
 nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/latest --generate-demo
 
-# 启动 FastAPI 实时检测接口与 Web SOC 看板 (http://127.0.0.1:8088)
+# 启动 FastAPI + WebSocket SOC v2.0 监控看板 (http://127.0.0.1:8088)
 nids serve --model-dir artifacts/checkpoints/latest --host 127.0.0.1 --port 8088
 ```
 
-### 5. 运行全套自动化测试与代码规范检查
+### 5. 运行全套自动化测试与代码检查
 ```bash
 pytest
 ruff check src tests
@@ -115,16 +121,21 @@ ruff check src tests
 ---
 
 ## 技术文档导航
-- [系统架构与数学原理 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
-- [v1.0 实测性能基准报告 (docs/BENCHMARK_REPORT.md)](docs/BENCHMARK_REPORT.md)
+- [v2.0 vs v1.0 全面演进与对比报告 (docs/V2_VS_V1_COMPARISON.md)](docs/V2_VS_V1_COMPARISON.md)
+- [NIDS v2.0 系统架构与核心数学原理 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
+- [v2.0 实测性能基准报告 (docs/BENCHMARK_REPORT.md)](docs/BENCHMARK_REPORT.md)
 - [Zeek 6/7/8 部署与流量接入指南 (docs/ZEEK_DEPLOYMENT.md)](docs/ZEEK_DEPLOYMENT.md)
 
 ---
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的核模糊聚类与多神经网络结合思路，并在后续工程迭代中演化为当前的 AFCM-MoE 架构）。
-2. Kuo-Lung Wu and Miin-Shen Yang, *"Alternative c-means clustering algorithms"*, Pattern Recognition, 35(10): 2267–2278, 2002.
-3. Nour Moustafa and Jill Slay, *"UNSW-NB15: a comprehensive data set for network intrusion detection systems"*, MilCIS, 2015.
-4. Iman Sharafaldin et al., *"Developing Realistic Distributed Denial of Service (DDoS) Attack Dataset and Taxonomy (CICDDoS2019)"*, IEEE ICCST, 2019.
-5. Communications Security Establishment (CSE) & Canadian Institute for Cybersecurity (CIC), *"A Realistic Cyber Defense Dataset (CSE-CIC-IDS2018)"*, 2018.
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，并经 v1.0 工程现代化与 v2.0 端到端深度度量重构演化为当前的 `Deep-DFC Hybrid Cascade` 架构）。
+2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
+3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
+4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.
+5. Anastasios N. Angelopoulos and Stephen Bates, *"Conformal Prediction: A Gentle Introduction"*, Foundations and Trends in Machine Learning, 2023.
+6. Scott M. Lundberg et al., *"From local explanations to global understanding with explainable AI for trees (TreeSHAP)"*, Nature Machine Intelligence, 2020.
+7. Nour Moustafa and Jill Slay, *"UNSW-NB15: a comprehensive data set for network intrusion detection systems"*, MilCIS, 2015.
+8. Iman Sharafaldin et al., *"Developing Realistic Distributed Denial of Service (DDoS) Attack Dataset and Taxonomy (CICDDoS2019)"*, IEEE ICCST, 2019.
+9. Communications Security Establishment (CSE) & Canadian Institute for Cybersecurity (CIC), *"A Realistic Cyber Defense Dataset (CSE-CIC-IDS2018)"*, 2018.

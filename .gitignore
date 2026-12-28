@@ -31,6 +31,9 @@ data/
 **/*.pt
 **/*.onnx
 **/*.onnx.data
+**/*.cbm
+**/lgbm_multiclass.txt
+**/stage0_lgbm.txt
 logs/
 *.pcap
 *.pcapng

@@ -1,14 +1,14 @@
-name: Modern NIDS CI
+name: Modern NIDS v2.0 CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, master ]
 
 jobs:
   cpp-core:
-    name: Build & Test C++20 Core Engine
+    name: Build & Test C++20 76-Dim Core Engine
     strategy:
       matrix:
         os: [ windows-latest, ubuntu-latest ]
@@ -23,11 +23,12 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
   python-engine:
-    name: Lint, Typecheck & Test Python AFCM-MoE Engine
+    name: Lint & Test Python Deep-DFC Hybrid Cascade Engine
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install Dependencies
@@ -35,7 +36,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dev]"
-      - name: Ruff Lint & Format Check
+      - name: Ruff Lint Check
         run: ruff check src tests
       - name: Pytest Suite
         run: pytest

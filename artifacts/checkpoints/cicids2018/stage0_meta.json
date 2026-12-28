@@ -1,0 +1,6 @@
+{
+  "safe_attack_prob_threshold": 0.11565861105918884,
+  "val_attack_recall": 0.9959870168191207,
+  "val_early_exit_rate": 0.3303176940879445,
+  "target_attack_recall": 0.996
+}

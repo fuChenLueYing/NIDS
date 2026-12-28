@@ -1,7 +1,7 @@
-"""Zeek JSONL 实时流特征提取器（与 C++20 `StreamFeatureAggregator` 数值等价）。
+"""Zeek JSONL 实时流特征提取器 (v2.0，与 C++20 `StreamFeatureAggregator` 76 维逐位等价)。
 
 同时支持：
-  1. Python 原生 O(1) 滑动时间窗流式提取（零外部进程开销，适配实时 FastAPI/WebSocket 服务）；
+  1. Python 原生 O(1) 2s 短窗 + 10s 无身份归纳主机图谱 + 100 流环形窗提取（适配实时 FastAPI 服务）；
   2. 离线批量调用编译后的 C++20 `nids-core aggregate-zeek` 进行超高速批量聚合。
 """
 
@@ -24,15 +24,30 @@ from nids.features.schema import (
     encode_conn_state,
     encode_protocol,
     encode_service,
+    fnv1a_hash_bucket,
 )
 
 _SYN_ERR_STATES = frozenset({"S0", "S1", "S2", "S3", "SH"})
 _REJ_ERR_STATES = frozenset({"REJ", "RSTO", "RSTR", "RSTOS0", "RSTRH"})
 
 
+def _optional_nonneg(rec: dict[str, Any], *keys: str) -> float:
+    """读取可选非负遥测字段；缺失、为 None 或 < 0 时返回标准 NaN（零碰撞语义）。"""
+    for k in keys:
+        if k in rec and rec[k] is not None and rec[k] != "":
+            try:
+                val = float(rec[k])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val >= 0.0:
+                return val
+            return math.nan
+    return math.nan
+
+
 @dataclass(slots=True)
 class FlowMetadata:
-    """单条网络流的告警上下文五元组元数据。"""
+    """单条网络流的告警上下文五元组与加密指纹元数据。"""
 
     ts: float
     uid: str
@@ -43,18 +58,27 @@ class FlowMetadata:
     proto: str
     service: str
     conn_state: str
+    ja4: str = ""
+    ja4s: str = ""
 
 
 class ZeekStreamExtractor:
-    """与 C++20 `StreamFeatureAggregator` 算法完全一致的 O(1) 滑动窗特征提取器。"""
+    """与 C++20 `StreamFeatureAggregator` 算法逐位一致的 O(1) 滑动窗与归纳图谱提取器。"""
 
-    def __init__(self, short_window_sec: float = 2.0, conn_window_size: int = 100) -> None:
+    def __init__(
+        self,
+        short_window_sec: float = 2.0,
+        conn_window_size: int = 100,
+        long_window_sec: float = 10.0,
+    ) -> None:
         self.short_window_sec = short_window_sec
         self.conn_window_size = conn_window_size
+        self.long_window_sec = long_window_sec
         self.reset()
 
     def reset(self) -> None:
-        """清空全部滑动窗口状态。"""
+        """清空全部滑动窗口与归纳主机图谱状态。"""
+        # 2s 短窗
         self._time_window: deque[tuple[float, str, str, int, str, bool, bool]] = deque()
         self._dst_conn: dict[str, int] = defaultdict(int)
         self._dst_syn: dict[str, int] = defaultdict(int)
@@ -62,6 +86,12 @@ class ZeekStreamExtractor:
         self._src_conn: dict[str, int] = defaultdict(int)
         self._src_dports: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
 
+        # 10s 无身份归纳主机图谱（源出度与目的入度）
+        self._long_window: deque[tuple[float, str, str]] = deque()
+        self._src_long_dsts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        self._dst_long_srcs: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+
+        # 最近 100 条连接环形窗
         self._recent_conns: deque[tuple[str, str]] = deque()
         self._recent_host_total: dict[str, int] = defaultdict(int)
         self._recent_host_srv: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -89,8 +119,29 @@ class ZeekStreamExtractor:
                 self._src_conn.pop(orig_h, None)
                 self._src_dports.pop(orig_h, None)
 
+    def _evict_expired_long(self, current_ts: float) -> None:
+        cutoff = current_ts - self.long_window_sec
+        while self._long_window and self._long_window[0][0] < cutoff:
+            _, orig_h, resp_h = self._long_window.popleft()
+
+            dst_map = self._src_long_dsts.get(orig_h)
+            if dst_map is not None:
+                dst_map[resp_h] -= 1
+                if dst_map[resp_h] <= 0:
+                    dst_map.pop(resp_h, None)
+                if not dst_map:
+                    self._src_long_dsts.pop(orig_h, None)
+
+            src_map = self._dst_long_srcs.get(resp_h)
+            if src_map is not None:
+                src_map[orig_h] -= 1
+                if src_map[orig_h] <= 0:
+                    src_map.pop(orig_h, None)
+                if not src_map:
+                    self._dst_long_srcs.pop(resp_h, None)
+
     def extract_record(self, rec: dict[str, Any]) -> tuple[np.ndarray, FlowMetadata]:
-        """解析单条 Zeek JSON 字典并返回 (52 维特征向量, 流元数据)。"""
+        """解析单条 Zeek JSON 字典并返回 (76 维零碰撞特征向量, 流元数据)。"""
         ts = float(rec.get("ts", 0.0) or 0.0)
         uid = str(rec.get("uid", ""))
         orig_h = str(rec.get("orig_h", rec.get("id.orig_h", "0.0.0.0")))
@@ -101,8 +152,11 @@ class ZeekStreamExtractor:
         service = str(rec.get("service", "unknown") or "unknown")
         conn_state = str(rec.get("conn_state", "OTH") or "OTH")
         history = str(rec.get("history", "") or "")
+        ja4 = str(rec.get("ja4", "") or "")
+        ja4s = str(rec.get("ja4s", "") or "")
 
         self._evict_expired(ts)
+        self._evict_expired_long(ts)
         is_syn = conn_state in _SYN_ERR_STATES
         is_rej = conn_state in _REJ_ERR_STATES
 
@@ -114,6 +168,10 @@ class ZeekStreamExtractor:
             self._dst_rej[resp_h] += 1
         self._src_conn[orig_h] += 1
         self._src_dports[orig_h][resp_p] += 1
+
+        self._long_window.append((ts, orig_h, resp_h))
+        self._src_long_dsts[orig_h][resp_h] += 1
+        self._dst_long_srcs[resp_h][orig_h] += 1
 
         if len(self._recent_conns) >= self.conn_window_size:
             old_dst, old_srv = self._recent_conns.popleft()
@@ -129,6 +187,8 @@ class ZeekStreamExtractor:
         self._recent_host_total[resp_h] += 1
         self._recent_host_srv[resp_h][service] += 1
 
+        proto_id = encode_protocol(proto)
+        service_id = encode_service(service)
         dur = max(float(rec.get("duration", 0.0) or 0.0), 0.0)
         safe_dur = max(dur, 1e-4)
         orig_bytes = max(float(rec.get("orig_bytes", 0.0) or 0.0), 0.0)
@@ -165,6 +225,13 @@ class ZeekStreamExtractor:
             max(len(self._src_dports[orig_h]), int(rec.get("win2s_src_uniq_dport_cnt", -1)))
         )
 
+        win10s_src_out_deg = float(
+            max(len(self._src_long_dsts[orig_h]), int(rec.get("win10s_src_uniq_dst_cnt", -1)))
+        )
+        win10s_dst_in_deg = float(
+            max(len(self._dst_long_srcs[resp_h]), int(rec.get("win10s_dst_uniq_src_cnt", -1)))
+        )
+
         host_tot = self._recent_host_total[resp_h]
         win100_same_srv_rate = (
             self._recent_host_srv[resp_h][service] / host_tot if host_tot > 0 else 0.0
@@ -179,11 +246,12 @@ class ZeekStreamExtractor:
             else 0.0
         )
 
-        f = np.zeros(CANONICAL_FEATURE_DIM, dtype=np.float64)
+        f = np.full(CANONICAL_FEATURE_DIM, math.nan, dtype=np.float64)
+
         # Group 1: 基础流与传输层 (0..11)
         f[0] = dur
-        f[1] = float(encode_protocol(proto))
-        f[2] = float(encode_service(service))
+        f[1] = float(proto_id)
+        f[2] = float(service_id)
         f[3] = float(encode_conn_state(conn_state))
         f[4] = min(max(orig_p, 0), 65535) / 65535.0
         f[5] = min(max(resp_p, 0), 65535) / 65535.0
@@ -228,7 +296,10 @@ class ZeekStreamExtractor:
         f[38] = syn_cnt / (ack_cnt + 1.0)
         f[39] = rst_cnt / (total_pkts + 1.0)
 
-        # Group 5: L7 应用层深度上下文 (40..45)
+        # Group 5: L7 应用层与现代加密上下文 (40..49)
+        is_quic = bool(rec.get("quic_present", False)) or (service_id == 25) or (
+            proto_id == 2 and resp_p == 443
+        )
         f[40] = 1.0 if bool(rec.get("tls_present", False)) else 0.0
         f[41] = max(float(rec.get("tls_sni_entropy", 0.0) or 0.0), 0.0)
         f[42] = 1.0 if bool(rec.get("dns_present", False)) else 0.0
@@ -236,14 +307,40 @@ class ZeekStreamExtractor:
         f[44] = 1.0 if bool(rec.get("http_present", False)) else 0.0
         http_ent = max(float(rec.get("http_uri_entropy", 0.0) or 0.0), 0.0)
         f[45] = http_ent + (2.5 if bool(rec.get("http_suspicious_uri", False)) else 0.0)
+        f[46] = 1.0 if is_quic else 0.0
+        f[47] = 1.0 if bool(rec.get("doh_suspect", False)) else 0.0
+        f[48] = fnv1a_hash_bucket(ja4)
+        f[49] = fnv1a_hash_bucket(ja4s)
 
-        # Group 6: 滑动窗口行为图谱 (46..51)
-        f[46] = win2s_dst_cnt
-        f[47] = win2s_dst_syn / win2s_dst_cnt if win2s_dst_cnt > 0.0 else 0.0
-        f[48] = win2s_dst_rej / win2s_dst_cnt if win2s_dst_cnt > 0.0 else 0.0
-        f[49] = win2s_src_cnt
-        f[50] = win2s_src_dports / win2s_src_cnt if win2s_src_cnt > 0.0 else 0.0
-        f[51] = win100_same_srv_rate
+        # Group 6: 精细包长分布、IAT 动力学、TCP 窗口/RTT/TTL 与活跃度特征 (50..68)
+        f[50] = _optional_nonneg(rec, "pkt_len_max")
+        f[51] = _optional_nonneg(rec, "pkt_len_min")
+        f[52] = _optional_nonneg(rec, "pkt_len_std")
+        f[53] = _optional_nonneg(rec, "fwd_pkt_len_max")
+        f[54] = _optional_nonneg(rec, "fwd_pkt_len_std")
+        f[55] = _optional_nonneg(rec, "bwd_pkt_len_std")
+        f[56] = _optional_nonneg(rec, "iat_std_ms")
+        f[57] = _optional_nonneg(rec, "iat_max_ms")
+        f[58] = _optional_nonneg(rec, "iat_min_ms")
+        f[59] = _optional_nonneg(rec, "orig_ttl", "src_ttl")
+        f[60] = _optional_nonneg(rec, "resp_ttl", "dst_ttl")
+        f[61] = _optional_nonneg(rec, "tcp_rtt_ms")
+        f[62] = _optional_nonneg(rec, "tcp_synack_ms")
+        f[63] = _optional_nonneg(rec, "init_fwd_win_bytes")
+        f[64] = _optional_nonneg(rec, "init_bwd_win_bytes")
+        f[65] = _optional_nonneg(rec, "fwd_seg_size_min")
+        f[66] = _optional_nonneg(rec, "active_mean_ms")
+        f[67] = _optional_nonneg(rec, "idle_mean_ms")
+        f[68] = _optional_nonneg(rec, "ct_state_ttl")
+
+        # Group 7: 滑动窗口与无身份归纳主机图谱 (69..75)
+        f[69] = win2s_dst_cnt
+        f[70] = win2s_dst_syn / win2s_dst_cnt if win2s_dst_cnt > 0.0 else 0.0
+        f[71] = win2s_dst_rej / win2s_dst_cnt if win2s_dst_cnt > 0.0 else 0.0
+        f[72] = win2s_src_cnt
+        f[73] = win2s_src_dports / win2s_src_cnt if win2s_src_cnt > 0.0 else 0.0
+        f[74] = win100_same_srv_rate
+        f[75] = math.log1p(win10s_src_out_deg) + math.log1p(win10s_dst_in_deg)
 
         meta = FlowMetadata(
             ts=ts,
@@ -255,11 +352,13 @@ class ZeekStreamExtractor:
             proto=proto,
             service=service,
             conn_state=conn_state,
+            ja4=ja4,
+            ja4s=ja4s,
         )
         return f, meta
 
     def extract_jsonl_file(self, jsonl_path: str | Path) -> tuple[np.ndarray, list[FlowMetadata]]:
-        """批量解析 Zeek JSONL 文件并输出特征矩阵与元数据列表。"""
+        """批量解析 Zeek JSONL 文件并输出 76 维特征矩阵与元数据列表。"""
         features: list[np.ndarray] = []
         metas: list[FlowMetadata] = []
         with Path(jsonl_path).open("r", encoding="utf-8") as fh:
@@ -301,7 +400,7 @@ def extract_zeek_via_cpp(
     output_csv_path: str | Path,
     cpp_binary: str | Path | None = None,
 ) -> pd.DataFrame:
-    """调用高性能 C++20 `nids-core aggregate-zeek` 聚合 Zeek JSONL 并返回 DataFrame。"""
+    """调用高性能 C++20 `nids-core aggregate-zeek` 聚合 Zeek JSONL 并返回 76 维 DataFrame。"""
     binary = Path(cpp_binary) if cpp_binary is not None else find_cpp_core_binary()
     if binary is None or not binary.exists():
         raise FileNotFoundError(

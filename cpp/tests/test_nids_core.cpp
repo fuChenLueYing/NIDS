@@ -97,7 +97,9 @@ void test_zeek_parser_and_sliding_window_aggregator() {
             ",\"resp_h\":\"192.168.1.10\",\"resp_p\":" + std::to_string(20 + i) +
             ",\"proto\":\"tcp\",\"service\":\"unknown\",\"conn_state\":\"S0\","
             "\"history\":\"S\",\"duration\":0.001,\"orig_bytes\":0,\"resp_bytes\":0,"
-            "\"orig_pkts\":1,\"resp_pkts\":0,\"http_present\":false}";
+            "\"orig_pkts\":1,\"resp_pkts\":0,\"http_present\":false,"
+            "\"win2s_dst_conn_cnt\":999,\"win2s_dst_syn_err_cnt\":999,"
+            "\"win2s_src_conn_cnt\":999,\"win2s_src_uniq_dport_cnt\":999}";
         nids::ZeekFlowRecord rec;
         require(nids::parse_zeek_json_line(line, rec), "JSONL parsing failed");
         last_feats = agg.process(rec);

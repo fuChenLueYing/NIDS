@@ -1,4 +1,4 @@
-"""Modern NIDS 2.0 三阶段 GPU 混合精度训练引擎 + 旧版 AFCM-ANN 基线训练器。
+"""NIDS v1.0 三阶段 GPU 混合精度训练引擎 + 旧版 AFCM-ANN 基线训练器。
 
 训练流程：
   Stage I   : 在标准化训练集上拟合 AFCM++ 核模糊聚类（支持 GPU 与 C++20 双引擎），生成软隶属度矩阵 U 与核距离 D_K；
@@ -23,6 +23,7 @@ from sklearn.metrics import f1_score
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, TensorDataset
 
+from nids import __version__
 from nids.config import NidsConfig
 from nids.datasets.base import DatasetBundle
 from nids.features.preprocessor import FlowFeaturePreprocessor
@@ -310,7 +311,7 @@ class AfcmMoeTrainer:
         set_global_seed(self.config.project.seed)
 
         console.print(
-            f"[bold cyan]=== 启动 Modern NIDS 2.0 AFCM-MoE 训练 ({bundle.dataset_name}) | "
+            f"[bold cyan]=== 启动 NIDS v{__version__} AFCM-MoE 训练 ({bundle.dataset_name}) | "
             f"Device: {self.device} | AMP: {self.use_amp} ===[/bold cyan]"
         )
 
@@ -415,7 +416,7 @@ class AfcmMoeTrainer:
             y_true=bundle.y_test,
             probs=test_probs,
             class_names=bundle.class_names,
-            model_name="Modern AFCM-MoE 2.0",
+            model_name="NIDS v1.0.1 (AFCM-MoE)",
             dataset_name=bundle.dataset_name,
             elapsed_sec=inf_sec,
         )
@@ -466,7 +467,7 @@ def train_and_evaluate_legacy_baseline(
 ) -> EvaluationReport:
     """在完全相同的数据集划分上复现旧版论文架构（11 维特征 + 4 簇硬切分 + 14 隐元双极 Sigmoid MLP + SGD/MSE）。
 
-    用于与 Modern NIDS 2.0 (AFCM-MoE + 52 维特征) 进行科学公平的量化对比实验。
+    用于与 NIDS v1.0 (AFCM-MoE + 52 维特征) 进行量化对比实验。
     """
     set_global_seed(seed)
     device = resolve_device(device_pref)

@@ -4,7 +4,7 @@
 ##! 核心能力：
 ##!   1. 采用现代 Zeek 6/7/8 命名空间与 Log Framework，直接输出结构化 JSONL (`nids_features.log`)
 ##!   2. 覆盖 L3/L4 基础流统计、TCP 历史标志解析、双向对称性、L7 (TLS/DNS/HTTP) 元数据与熵值
-##!   3. 使用 Zeek 原生 `&create_expire` 滑动时间窗表，O(1) 复杂度实时计算源/目的主机行为统计
+##!   3. 输出基于 `&create_expire` 的辅助主机计数；严格 2s 滑动窗口由下游聚合器重算
 ##! =============================================================================
 
 @load base/protocols/conn
@@ -19,7 +19,7 @@ export {
     ## 注册自定义 NIDS 特征日志流，默认写入 nids_features.log (JSON 格式)
     redef enum Log::ID += { LOG };
 
-    ## 滑动时间窗口长度（短窗 2 秒对应突发 DDoS/扫描，长窗 10 秒对应慢速探测/暴力破解）
+    ## 辅助表的创建过期时间（非严格滑动窗口；下游 C++/Python 聚合器为权威实现）
     const short_window: interval = 2sec &redef;
     const long_window: interval = 10sec &redef;
 
@@ -74,7 +74,7 @@ export {
         http_resp_body_len: count &log &default=0;
         http_suspicious_uri: bool &log &default=F;
 
-        ## Zeek 侧原生 O(1) 滑动时间窗行为统计（源/目的主机聚合）
+        ## Zeek 侧辅助计数（下游会忽略这些值并从连接事件重建严格 2s 滑动窗口）
         win2s_dst_conn_cnt: count &log &default=0;
         win2s_dst_syn_err_cnt: count &log &default=0;
         win2s_dst_rej_err_cnt: count &log &default=0;
@@ -132,7 +132,7 @@ type SrcWinStats: record {
     dsts: set[addr] &default=set();
 };
 
-## 自动过期内存受控滑动窗口表（O(1) 查找与更新）
+## 创建后自动过期的主机汇总表（仅作诊断；不保证与事件级滑动窗口等价）
 global dst_win_2s: table[addr] of DstWinStats &create_expire=short_window;
 global dst_win_10s: table[addr] of count &default=0 &create_expire=long_window;
 global src_win_2s: table[addr] of SrcWinStats &create_expire=short_window;

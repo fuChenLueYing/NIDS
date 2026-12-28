@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nids import __version__
 from nids.models.afcm import AfcmClusterer, AfcmLayer
 from nids.models.experts import SEResTabularExpert
 from nids.models.fusion import FuzzyGatedMetaFusion
@@ -59,7 +60,7 @@ class OodCalibration:
 
 
 class AfcmMoeModel(nn.Module):
-    """Modern NIDS 2.0 端到端三阶段 AFCM-MoE 入侵检测神经网络。"""
+    """NIDS v1.0 端到端三阶段 AFCM-MoE 入侵检测神经网络。"""
 
     def __init__(
         self,
@@ -149,7 +150,7 @@ class AfcmMoeModel(nn.Module):
         torch.save(self.state_dict(), out_dir / "afcm_moe.pt")
 
         meta = {
-            "version": "2.0.0",
+            "version": __version__,
             "arch_config": self.arch_config,
             "class_names": class_names,
             "feature_names": feature_names,

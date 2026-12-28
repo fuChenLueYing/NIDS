@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -11,6 +12,7 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
+from nids import __version__
 from nids.config import load_config
 from nids.datasets import (
     CicDdos2019Adapter,
@@ -30,10 +32,18 @@ from nids.training import AfcmMoeTrainer, train_and_evaluate_legacy_baseline
 
 app = typer.Typer(
     name="nids",
-    help="NIDS v1.0 — AFCM-MoE + Zeek + C++20 网络入侵检测系统",
+    help=f"NIDS v{__version__} — AFCM-MoE + Zeek + C++20 网络入侵检测系统",
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _default_model_dir() -> str:
+    return os.environ.get("NIDS_MODEL_DIR", "artifacts/checkpoints/latest")
+
+
+def _default_alert_log() -> str:
+    return os.environ.get("NIDS_ALERT_LOG", "logs/alerts.ecs.jsonl")
 
 
 def _load_or_cache(name: str, mode: Literal["canonical", "native"], max_samples: int | None, seed: int):
@@ -100,7 +110,7 @@ def train(
     artifacts = trainer.fit_and_evaluate(bundle, save_dir=save_dir, export_onnx=True)
     r = artifacts.eval_report
 
-    table = Table(title=f"NIDS v1.0 评估结果 ({bundle.dataset_name})")
+    table = Table(title=f"NIDS v{__version__} 评估结果 ({bundle.dataset_name})")
     table.add_column("指标", style="cyan")
     table.add_column("数值", style="bold green")
     table.add_row("准确率 (Accuracy)", f"{r.accuracy * 100:.2f}%")
@@ -126,8 +136,8 @@ def train(
 @app.command()
 def replay(
     input_file: str = typer.Option("logs/sample_zeek.jsonl", help="Zeek JSONL 日志路径"),
-    model_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型检查点目录"),
-    alert_log: str = typer.Option("logs/alerts.ecs.jsonl", help="ECS 告警输出文件"),
+    model_dir: str = typer.Option(_default_model_dir(), help="模型检查点目录"),
+    alert_log: str = typer.Option(_default_alert_log(), help="ECS 告警输出文件"),
     generate_demo: bool = typer.Option(False, help="若输入文件不存在则自动生成仿真 Zeek 日志"),
 ) -> None:
     """回放 Zeek JSONL 流量日志并生成 ECS 威胁告警。"""
@@ -143,13 +153,13 @@ def replay(
 
 @app.command()
 def serve(
-    model_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型检查点目录"),
-    host: str = typer.Option("127.0.0.1", help="监听地址"),
-    port: int = typer.Option("8088", help="监听端口"),
+    model_dir: str = typer.Option(_default_model_dir(), help="模型检查点目录"),
+    host: str = typer.Option(os.environ.get("NIDS_HOST", "127.0.0.1"), help="监听地址"),
+    port: int = typer.Option(int(os.environ.get("NIDS_PORT", "8088")), help="监听端口"),
 ) -> None:
     """启动 FastAPI 实时入侵检测 API 与 Web SOC 监控看板。"""
     api_app = create_app(model_dir=model_dir)
-    console.print(f"[bold green]NIDS v1.0 SOC 看板已启动: http://{host}:{port}[/bold green]")
+    console.print(f"[bold green]NIDS v{__version__} SOC 看板已启动: http://{host}:{port}[/bold green]")
     uvicorn.run(api_app, host=host, port=int(port), log_level="info")
 
 

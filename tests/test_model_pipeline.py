@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from nids import __version__
 from nids.config import NidsConfig
 from nids.datasets.synthetic import build_synthetic_bundle
 from nids.models import AfcmMoeModel, OnnxNidsSession
@@ -37,6 +38,7 @@ def test_end_to_end_afcm_moe_training_and_onnx_parity(tmp_path: Path) -> None:
     # 验证重新加载 PyTorch 检查点与 ONNX Runtime 推理严格一致
     reloaded_model, meta = AfcmMoeModel.load_checkpoint(ckpt_dir, device="cpu")
     assert meta["arch_config"]["num_clusters"] == 4
+    assert meta["version"] == __version__
 
     x_sample = artifacts.preprocessor.transform(bundle.x_test[:16])
     ort_session = OnnxNidsSession(artifacts.onnx_path, providers=["CPUExecutionProvider"])

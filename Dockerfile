@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=cpp-builder /src/build/cpp/nids-core /usr/local/bin/nids-core
+COPY --from=cpp-builder /src/build/nids-core /usr/local/bin/nids-core
 COPY pyproject.toml README.md ./
 COPY configs ./configs
 COPY src ./src

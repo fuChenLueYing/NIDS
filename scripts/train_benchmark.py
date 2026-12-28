@@ -1,11 +1,12 @@
-"""Modern NIDS 2.0 三大真实数据集全量 RTX GPU 训练与新旧引擎对比基准脚本。
+"""NIDS v1.0 三大基准数据集训练与新旧引擎对比脚本。
 
 依次执行四组真实大规模实验，并导出生产检查点 (`artifacts/checkpoints/latest`) 与单图 ONNX：
   1. UNSW-NB15 (官方 175K 训练 / 82K 测试, 9 类现代综合攻击)
   2. CIC-DDoS2019 (01-12 训练日 / 03-11 跨天测试日, 多向量反射/放大 DDoS)
   3. CIC-IDS-2018 (10 天全谱系企业攻击: DoS/DDoS/BruteForce/WebAttack/Infiltration/Bot)
   4. 三库统一 52 维联合生产模型 (UNSW-NB15 + CIC-DDoS2019 + CIC-IDS-2018 -> latest)
-每组均在同一数据划分上与旧版 AFCM-ANN (11 维特征 + 4×14 双极 Sigmoid MLP + SGD/MSE) 进行公平量化对比。
+每组均在同一数据划分上与旧版 AFCM-ANN（11 维特征 + 4×14 双极 Sigmoid MLP + SGD/MSE）
+进行量化对比。该脚本用于生成带 legacy 基线的新报告结构；v1.0.0 的历史 JSON 保留原样。
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
+from nids import __version__
 from nids.config import load_config
 from nids.datasets import combine_canonical_bundles, load_processed_bundle_npz
 from nids.models.onnx_export import OnnxNidsSession
@@ -66,11 +68,12 @@ def _run_experiment(cfg, name: str, bundle, save_dir: str, legacy_epochs: int = 
             "partition_coefficient": modern.afcm.metrics_.partition_coefficient if modern.afcm.metrics_ else 0.0,
             "xie_beni_index": modern.afcm.metrics_.xie_beni_index if modern.afcm.metrics_ else 0.0,
         },
-        "modern_afcm_moe": modern.eval_report.to_dict(),
+        "afcm_moe_v1": modern.eval_report.to_dict(),
         "legacy_afcm_ann": legacy.to_dict(),
         "train_wall_sec": round(modern.train_wall_sec, 2),
         "onnx_max_diff": modern.onnx_max_diff,
         "onnx_cpu_bench": onnx_bench,
+        "device": str(trainer.device),
     }
 
 
@@ -83,11 +86,16 @@ def main() -> None:
     ids18_bundle = load_processed_bundle_npz(proc_dir / "cicids2018_canonical.npz")
     combined_bundle = combine_canonical_bundles([unsw_bundle, ddos_bundle, ids18_bundle], seed=cfg.project.seed)
 
-    results: dict = {"experiments": {}, "device": cfg.project.device}
+    results: dict = {
+        "version": __version__,
+        "architecture": "AFCM-MoE (52-dim canonical)",
+        "experiments": {},
+    }
 
     results["experiments"]["unsw_nb15"] = _run_experiment(
         cfg, "UNSW-NB15 (Official Split)", unsw_bundle, "artifacts/checkpoints/unsw_nb15"
     )
+    results["device"] = results["experiments"]["unsw_nb15"]["device"]
     results["experiments"]["cicddos2019"] = _run_experiment(
         cfg, "CIC-DDoS2019 (01-12 Train -> 03-11 Cross-Day Test)", ddos_bundle, "artifacts/checkpoints/cicddos2019"
     )
@@ -105,7 +113,9 @@ def main() -> None:
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    table = Table(title="Modern NIDS 2.0 (AFCM-MoE 52维) vs Legacy AFCM-ANN (11维) 三大真实数据集基准对比")
+    table = Table(
+        title=f"NIDS v{__version__} (AFCM-MoE 52维) vs Legacy AFCM-ANN (11维) 基准对比"
+    )
     table.add_column("数据集", style="cyan")
     table.add_column("模型架构", style="white")
     table.add_column("Accuracy", justify="right")
@@ -118,7 +128,7 @@ def main() -> None:
     for ds_key, exp in results["experiments"].items():
         for tag, r in [
             ("Legacy AFCM-ANN (11维)", exp["legacy_afcm_ann"]),
-            ("Modern AFCM-MoE (52维)", exp["modern_afcm_moe"]),
+            ("Modern AFCM-MoE (52维)", exp["afcm_moe_v1"]),
         ]:
             table.add_row(
                 ds_key,

@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
+from nids.jsonl_utils import extract_complete_jsonl_records
 from nids.runtime.detector import DetectionResult, RealtimeNidsDetector
 
 
@@ -93,6 +94,7 @@ async def tail_zeek_log(
     path = Path(log_path)
     offset = 0
     initialized = False
+    pending = b""
 
     while True:
         if not path.exists():
@@ -106,18 +108,16 @@ async def tail_zeek_log(
         elif file_size < offset:
             # Zeek 完成日志轮转，重置文件偏移
             offset = 0
+            pending = b""
 
         if file_size > offset:
-            with path.open("r", encoding="utf-8") as fh:
+            with path.open("rb") as fh:
                 fh.seek(offset)
-                for line in fh:
-                    raw = line.strip()
-                    if raw.startswith("{"):
-                        try:
-                            yield json.loads(raw)
-                        except json.JSONDecodeError:
-                            continue
+                chunk = fh.read()
                 offset = fh.tell()
+            records, pending = extract_complete_jsonl_records(pending, chunk)
+            for record in records:
+                yield record
         await asyncio.sleep(poll_interval_sec)
 
 

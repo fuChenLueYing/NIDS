@@ -26,13 +26,13 @@ services:
       dockerfile: Dockerfile
     container_name: nids-afcm-moe-engine
     ports:
-      - "8088:8088"
+      - "127.0.0.1:8088:8088"
     volumes:
       - ./logs:/app/logs
       - ./artifacts:/app/artifacts
       - ./configs:/app/configs:ro
     environment:
-      - NIDS_LOG_DIR=/app/logs/zeek
+      - NIDS_ALERT_LOG=/app/logs/alerts.ecs.jsonl
       - NIDS_MODEL_DIR=/app/artifacts/checkpoints/latest
     depends_on:
       - zeek-sensor

@@ -13,7 +13,7 @@ class ProjectConfig(BaseModel):
     """项目基础元数据与设备配置。"""
 
     name: str = "NIDS-AFCM-MoE"
-    version: str = "1.0.0"
+    version: str = "1.0.1"
     seed: int = 42
     device: Literal["auto", "cuda", "cpu"] = "auto"
 
@@ -90,7 +90,7 @@ class RuntimeConfig(BaseModel):
 
 
 class NidsConfig(BaseModel):
-    """Modern NIDS 2.0 顶层完整配置对象。"""
+    """NIDS v1.0 顶层完整配置对象。"""
 
     project: ProjectConfig = Field(default_factory=ProjectConfig)
     features: FeatureConfig = Field(default_factory=FeatureConfig)

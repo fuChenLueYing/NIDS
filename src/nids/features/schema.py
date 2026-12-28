@@ -1,4 +1,7 @@
-"""Modern NIDS 2.0 统一 52 维规范特征体系与 10 类现代威胁分类法。
+"""NIDS v1.0 兼容的 52 列特征契约与 10 类威胁分类法。
+
+注意：这些列在 UNSW/CIC 数据集中可能由不同代理量或零填充得到；固定列位置不代表跨数据源
+物理语义完全一致。v2 的 76 维零碰撞 schema 不在本维护分支范围内。
 
 本模块与 C++20 引擎 `cpp/include/nids/types.hpp` 中的 `kCanonicalFeatureNames` 保持逐位严格对齐，
 确保 Zeek 实时流、C++20 聚合器、UNSW-NB15、CICDDoS2019 与 CIC-IDS2017 在同一特征空间无缝协同。

@@ -2,7 +2,7 @@
 
 数学演进：
   - 旧版 `keras_stage3.py`: 仅做一次静态矩阵乘 `M^T @ u` 后送入 `4 -> 13 -> 4` 极浅网络；
-  - Modern NIDS 2.0:
+  - NIDS v1.0 AFCM-MoE:
       1. 保留经典模糊加权输出 z_fuzzy = sum_c u_c(x) * z_c(x) 作为残差基线；
       2. 引入基于特征与核距离上下文的动态门控修正 delta_g(x, d_K)，得到自适应模糊门控聚合
          z_gated = sum_c softmax(log(u_c + eps) + delta_g_c) * z_c(x)；

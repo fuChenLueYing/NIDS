@@ -58,3 +58,28 @@ def test_zeek_extractor_cpp_python_parity(tmp_path: Path) -> None:
 
     # 相对误差容忍 1e-4（浮点 CSV 有效位），验证 52 个特征完全等价
     assert np.allclose(py_feats, cpp_feats, rtol=1e-4, atol=1e-4)
+
+
+def test_authoritative_window_ignores_stale_zeek_summary_fields() -> None:
+    extractor = ZeekStreamExtractor()
+    rec = {
+        "ts": 100.0,
+        "uid": "Cstale",
+        "orig_h": "192.0.2.10",
+        "orig_p": 40000,
+        "resp_h": "198.51.100.20",
+        "resp_p": 80,
+        "proto": "tcp",
+        "service": "http",
+        "conn_state": "S0",
+        "history": "S",
+        "win2s_dst_conn_cnt": 999,
+        "win2s_dst_syn_err_cnt": 999,
+        "win2s_src_conn_cnt": 999,
+        "win2s_src_uniq_dport_cnt": 999,
+    }
+    features, _ = extractor.extract_record(rec)
+    assert features[46] == 1.0
+    assert features[47] == 1.0
+    assert features[49] == 1.0
+    assert features[50] == 1.0

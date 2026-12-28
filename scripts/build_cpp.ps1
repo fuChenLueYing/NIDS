@@ -6,18 +6,38 @@
 .PARAMETER GenerateSolution
     同时生成 Visual Studio 18 2026 (.sln/.vcxproj) 解决方案以便在 IDE 中直接浏览和调试。
 .PARAMETER OpenIDE
-    编译完成后自动调用本机 Visual Studio (E:\Visual Studio\Community\Common7\IDE\devenv.exe) 打开项目。
+    编译完成后自动调用检测到的 Visual Studio 打开项目。
+.PARAMETER VsRoot
+    Visual Studio 安装根目录；默认读取 NIDS_VS_ROOT 或通过 vswhere/常见路径自动检测。
 #>
 param(
     [ValidateSet("Release", "Debug")]
     [string]$Config = "Release",
     [switch]$GenerateSolution,
-    [switch]$OpenIDE
+    [switch]$OpenIDE,
+    [string]$VsRoot = $env:NIDS_VS_ROOT
 )
 
 $ErrorActionPreference = "Stop"
 
-$VsRoot = "E:\Visual Studio\Community"
+if ([string]::IsNullOrWhiteSpace($VsRoot)) {
+    $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $VsWhere) {
+        $VsRoot = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+    }
+}
+if ([string]::IsNullOrWhiteSpace($VsRoot)) {
+    $Candidates = @(
+        "C:\Program Files\Microsoft Visual Studio\2022\Community",
+        "C:\Program Files\Microsoft Visual Studio\2022\Professional",
+        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise",
+        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools"
+    )
+    $VsRoot = $Candidates | Where-Object { Test-Path (Join-Path $_ "VC\Auxiliary\Build\vcvars64.bat") } | Select-Object -First 1
+}
+if ([string]::IsNullOrWhiteSpace($VsRoot)) {
+    throw "未检测到 Visual Studio C++ 工具链。请设置 -VsRoot 或 NIDS_VS_ROOT。"
+}
 $VcvarsBat = Join-Path $VsRoot "VC\Auxiliary\Build\vcvars64.bat"
 $CmakeDir = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 $NinjaDir = Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"

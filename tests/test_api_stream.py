@@ -56,6 +56,8 @@ def test_realtime_detector_replay_and_fastapi_endpoints(tmp_path: Path) -> None:
     r_home = client.get("/")
     assert r_home.status_code == 200
     assert "NIDS v1.0" in r_home.text
+    assert r_home.headers["x-content-type-options"] == "nosniff"
+    assert "escapeHtml(a.source.ip)" in r_home.text
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
@@ -79,3 +81,36 @@ def test_realtime_detector_replay_and_fastapi_endpoints(tmp_path: Path) -> None:
         init_msg = json.loads(ws.receive_text())
         assert init_msg["type"] == "init"
         assert init_msg["metrics"]["total_flows"] == 65
+
+
+def test_api_rejects_malformed_records_before_model_inference(tmp_path: Path) -> None:
+    app = create_app(model_dir=tmp_path / "missing-model")
+    client = TestClient(app)
+
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "model_not_loaded"
+
+    bad_ip = client.post(
+        "/api/detect/zeek",
+        json={"records": [{"orig_h": "<img src=x onerror=alert(1)>"}]},
+    )
+    assert bad_ip.status_code == 422
+
+    bad_port = client.post(
+        "/api/detect/zeek",
+        json={"records": [{"orig_h": "192.0.2.1", "orig_p": 70000}]},
+    )
+    assert bad_port.status_code == 422
+
+    oversized = client.post(
+        "/api/detect/zeek",
+        json={"records": [{}] * 4097},
+    )
+    assert oversized.status_code == 422
+
+    valid = client.post(
+        "/api/detect/zeek",
+        json={"records": [{"ts": 1.0, "orig_h": "192.0.2.1", "resp_h": "198.51.100.1"}]},
+    )
+    assert valid.status_code == 503

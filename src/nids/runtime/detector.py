@@ -96,6 +96,7 @@ class RealtimeNidsDetector:
         self.extractor = ZeekStreamExtractor()
 
         onnx_file = self.model_dir / "nids_afcm_moe.onnx"
+        pt_file = self.model_dir / "afcm_moe.pt"
         self.onnx_session: OnnxNidsSession | None = None
         self.torch_model: AfcmMoeModel | None = None
 
@@ -103,6 +104,12 @@ class RealtimeNidsDetector:
             self.onnx_session = OnnxNidsSession(onnx_file)
             self.backend = "onnxruntime"
         else:
+            if not pt_file.exists():
+                raise FileNotFoundError(
+                    f"模型目录 {self.model_dir} 缺少可用权重: "
+                    f"需要 {onnx_file.name} 或 {pt_file.name}；"
+                    "请先运行 `nids train` 生成检查点（仓库仅提交元数据）。"
+                )
             device = "cuda" if torch.cuda.is_available() else "cpu"
             self.torch_model, _ = AfcmMoeModel.load_checkpoint(self.model_dir, device=device)
             self.backend = f"pytorch-{device}"

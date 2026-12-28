@@ -1,6 +1,7 @@
-# NIDS v1.0 系统架构与技术原理
+# NIDS v1.0.1 系统架构与技术原理
 
-本文档描述 **NIDS v1.0** 的总体架构设计、统一 52 维规范特征体系、C++20 核心算法引擎、三阶段 AFCM-MoE 深度学习模型、零日分布外（OOD）检测机制以及实时流式部署链路。
+本文档描述维护分支中 **NIDS v1.0.1** 的 52 维 AFCM-MoE 架构、C++20 核心引擎、
+OOD 启发式告警和实时链路。v2 Deep-DFC 不在此分支范围内。
 
 ---
 
@@ -39,7 +40,9 @@ flowchart LR
 
 ## 2. 统一 52 维规范特征体系（6 大特征家族）
 
-系统定义了一套在 C++20（`cpp/include/nids/types.hpp`）与 Python（`src/nids/features/schema.py`）之间逐位对齐的 52 维规范特征空间，使实时 Zeek 传感器输出与多源公开基准数据集（UNSW-NB15、CIC-DDoS2019、CSE-CIC-IDS2018）在同一数值语义下运行：
+系统在 C++20 与 Python 之间固定了 52 个列位置。**固定位置不等于跨数据源物理语义完全一致**：
+UNSW-NB15 与 CICFlowMeter 的部分列由代理量或零填充得到，而在线 Zeek 使用自身遥测。
+因此下表是 v1 的兼容特征契约；用它训练的联合模型不能直接宣称为在线 Zeek 等价模型。
 
 | 特征家族 | 维度 | 核心特征组成 | 检测作用 |
 |---|---:|---|---|
@@ -96,9 +99,11 @@ $$u_{ij} = \frac{\left(d_{\min,i} / D_K(\mathbf{x}_i, \mathbf{v}_j)\right)^{\fra
 2. **上下文动态门控修正**：门控网络依据 $[\mathbf{x}, \mathbf{u}(\mathbf{x}), \mathbf{D}_K(\mathbf{x})]$ 预测对数权重残差 $\Delta \mathbf{g}$，得到 $\tilde{\mathbf{u}} = \mathrm{softmax}(\log(\mathbf{u} + \varepsilon) + \Delta \mathbf{g})$ 与 $\mathbf{z}_{\mathrm{gated}} = \sum_{c=1}^{C} \tilde{u}_c \mathbf{z}_c(\mathbf{x})$；
 3. **残差元分类头**：拼接 $\mathbf{z}_{\mathrm{fuzzy}}$、$\mathbf{z}_{\mathrm{gated}}$、专家概率标准差 $\sigma(\mathbf{p}_{1:C})$、$\mathbf{u}$、$\mathbf{D}_K$ 及全局特征编码 $h_{\mathrm{global}}(\mathbf{x})$，以可学习残差系数输出最终 logits：
    $$\mathbf{z}_{\mathrm{final}} = \mathbf{z}_{\mathrm{gated}} + \alpha \cdot f_{\mathrm{meta}}(\cdot)$$
-4. **零日 / 分布外未知攻击检测（OOD）**：基于验证集正常流量的最小高斯核距离 $d_{\min}(\mathbf{x})$ 与预测香农熵 $H(\mathbf{p}(\mathbf{x}))$ 计算标准化异常分：
+4. **OOD 启发式异常告警**：基于验证集正常流量的最小高斯核距离 $d_{\min}(\mathbf{x})$ 与预测香农熵 $H(\mathbf{p}(\mathbf{x}))$ 计算标准化异常分：
    $$S_{\mathrm{OOD}}(\mathbf{x}) = w_d \frac{d_{\min}(\mathbf{x}) - \mu_d}{\sigma_d} + w_e \frac{H(\mathbf{p}(\mathbf{x})) - \mu_e}{\sigma_e}$$
-   超过 99% 分位阈值 $\tau$ 的异常正常流自动触发 `ZeroDay_Anomaly` 高危告警。
+超过验证集正常流 99% 分位阈值 $\tau$ 的流量触发 `ZeroDay_Anomaly` 告警。该阈值是启发式
+尾部分数，没有独立未知攻击测试集，不能解释为已保证的零日检出率；同一验证集还用于早停，
+因此阈值在分布外样本上的表现需要另行校准和评测。
 
 ---
 

@@ -191,17 +191,14 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
         }
     }
 
-    // 优先采用本地 O(1) 滑动窗统计，若 Zeek 侧传入更丰富的实时窗统计则取最大值融合
-    const double win2s_dst_cnt =
-        static_cast<double>(std::max(dst_counter.conn_cnt, rec.win2s_dst_conn_cnt));
-    const double win2s_dst_syn_cnt =
-        static_cast<double>(std::max(dst_counter.syn_err_cnt, rec.win2s_dst_syn_err_cnt));
-    const double win2s_dst_rej_cnt =
-        static_cast<double>(std::max(dst_counter.rej_err_cnt, rec.win2s_dst_rej_err_cnt));
-    const double win2s_src_cnt =
-        static_cast<double>(std::max(src_counter.conn_cnt, rec.win2s_src_conn_cnt));
-    const double win2s_src_uniq_dports = static_cast<double>(
-        std::max(static_cast<int>(src_counter.dport_refcnt.size()), rec.win2s_src_uniq_dport_cnt));
+    // 以事件级滑动队列为唯一权威来源。Zeek 的 &create_expire 汇总并非严格滑动窗口，
+    // 不将其混入，避免陈旧统计污染在线特征。
+    const double win2s_dst_cnt = static_cast<double>(dst_counter.conn_cnt);
+    const double win2s_dst_syn_cnt = static_cast<double>(dst_counter.syn_err_cnt);
+    const double win2s_dst_rej_cnt = static_cast<double>(dst_counter.rej_err_cnt);
+    const double win2s_src_cnt = static_cast<double>(src_counter.conn_cnt);
+    const double win2s_src_uniq_dports =
+        static_cast<double>(src_counter.dport_refcnt.size());
 
     const double win100_same_srv_rate =
         recent_host.total > 0

@@ -5,7 +5,7 @@
 
 project:
   name: "NIDS-AFCM-MoE"
-  version: "1.0.0"
+  version: "1.0.1"
   seed: 42
   device: "auto" # auto | cuda | cpu
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 from rich.console import Console
 
+from nids import __version__
 from nids.config import load_datasets_config
 
 console = Console()
@@ -30,7 +31,7 @@ def _download_file(urls: Iterable[str], dest: Path, timeout_sec: float = 120.0) 
                 url,
                 follow_redirects=True,
                 timeout=httpx.Timeout(timeout_sec, connect=20.0),
-                headers={"User-Agent": "Modern-NIDS/2.0"},
+                headers={"User-Agent": f"NIDS/{__version__}"},
             ) as resp:
                 resp.raise_for_status()
                 total = 0

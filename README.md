@@ -1,12 +1,15 @@
 # NIDS v1.0 — 基于 Zeek、C++20 与 AFCM-MoE 的现代网络入侵检测系统
 
-[![Version](https://img.shields.io/badge/Release-v1.0.0-0ea5e9.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Version](https://img.shields.io/badge/Maintenance-v1.0.1-0ea5e9.svg)](docs/MAINTENANCE_V1.0.1.md)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20Visual%20Studio%202026-00599C.svg)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-3.12%20%2F%20PyTorch%20CUDA-EE4C2C.svg)](pyproject.toml)
 [![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8%20JSON-0A9396.svg)](zeek/scripts/nids_features.zeek)
 [![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/onnx_export.py)
 
-**NIDS v1.0** 是一款面向现代高速网络环境的混合式网络入侵检测系统（Network Intrusion Detection System），由作者在自有早期原型项目基础上持续迭代重构而成。系统采用 **Zeek 6/7/8 结构化流量遥测 + C++20 高性能特征聚合与核模糊聚类引擎 + PyTorch 三阶段 AFCM-MoE 深度学习模型 + 单图 ONNX Runtime 生产推理 + FastAPI/WebSocket SOC 实时看板** 架构，覆盖现代主流 10 大网络威胁类别与零日分布外（OOD）未知威胁感知。
+**NIDS v1.0.1** 是 `v1.0.0` 的隔离维护分支，保留 52 维 AFCM-MoE 架构，不包含
+`master` 上的 v2 Deep-DFC 实现。系统采用 **Zeek 6/7/8 结构化流量遥测 + C++20 特征聚合与核模糊聚类引擎 + PyTorch 三阶段 AFCM-MoE + ONNX Runtime + FastAPI/WebSocket 看板**。
+
+> 重要边界：仓库只提交历史流程元数据，不附带可直接推理的 `.onnx`/`.pt` 权重。请先按快速开始生成检查点。OOD 是启发式尾部告警，不是已经量化验证的零日召回率。完整修复与保留限制见 [MAINTENANCE_V1.0.1.md](docs/MAINTENANCE_V1.0.1.md)。
 
 ---
 
@@ -14,12 +17,14 @@
 
 1. **Zeek 6/7/8 多维流量遥测套件** ([zeek/](zeek/))
    - 符合标准 `zkg` 包规范，通过 [nids_features.zeek](zeek/scripts/nids_features.zeek) 直接输出结构化 JSONL 流量特征流；
-   - 涵盖 L3/L4 连接与传输特征、**TLS / DNS / HTTP L7 应用层深度元数据与香农熵**，以及基于 `&create_expire` 过期表的 $O(1)$ 实时滑动窗口统计；
-   - 提供 [docker-compose.yml](docker-compose.yml) 实现 Zeek 传感器与检测引擎一键容器化部署。
+   - 涵盖 L3/L4 连接与传输特征、**TLS / DNS / HTTP L7 应用层元数据与香农熵**；
+   - Zeek 侧 `&create_expire` 表只输出辅助主机计数；严格的 2 秒滑动窗口由 C++/Python 事件队列重建；
+   - 提供 [docker-compose.yml](docker-compose.yml) 编排模板；镜像不内置训练权重，需挂载自行生成的检查点。
 
 2. **统一 52 维规范特征空间与多数据集适配框架** ([schema.py](src/nids/features/schema.py), [datasets/](src/nids/datasets/))
    - 构建覆盖基础流与传输层、流量体量与双向不对称、速率/IAT 时序突发、TCP 细粒度标志位、L7 应用层上下文、滑动窗口行为图谱 6 大特征家族的 **52 维规范特征体系**；
-   - 原生支持 **UNSW-NB15**、**CIC-DDoS2019**、**CSE-CIC-IDS2018**（及可选 CIC-IDS2017）无缝映射至同一特征空间与 **10 大统一威胁分类法**，并支持从原始 `.zip` 归档零落盘流式提取，极大节省磁盘空间。
+   - 原生支持 UNSW-NB15、CIC-DDoS2019、CSE-CIC-IDS2018 及可选 CIC-IDS2017 的 52 列位置映射与 10 类标签映射；
+   - **限制**：部分列在不同数据源中仍是代理量或零填充，不能视为物理语义完全一致的统一特征；联合基准不直接等同于在线 Zeek 泛化精度。
 
 3. **Visual Studio MSVC C++20 高速核心引擎** ([cpp/](cpp/))
    - **AFCM++ 核自适应模糊聚类引擎** ([afcm.cpp](cpp/src/afcm.cpp))：动态连续内存布局、K-Means++ 启发式初始化、鲁棒中位数核带宽 $\beta$、防相消 `-expm1` 高斯核计算、防溢出缩放与 OpenMP 并行加速，实测 52 维 8 簇推理吞吐达 **714.6 万流/秒**；
@@ -29,7 +34,7 @@
 4. **三阶段 AFCM-MoE 深度学习检测引擎与单图 ONNX 部署** ([models/](src/nids/models/))
    - **Stage I（AFCM++ 核模糊聚类层）**：计算样本在 8 个模糊子空间中的软隶属度向量 $\mathbf{u}(\mathbf{x})$ 与高斯核距离 $\mathbf{D}_K(\mathbf{x})$；
    - **Stage II（SE-ResMLP 残差通道注意力专家集群）**：为每个模糊子空间训练独立深度残差特征注意力专家，结合软模糊加权 **Class-Balanced Focal Loss**、标签平滑、AdamW、余弦退火与 FP16 AMP 混合精度训练；
-   - **Stage III（动态模糊门控元融合 + 零日 OOD 检测）**：在模糊加权集成之上引入上下文动态门控修正，并融合最小高斯核距离与预测香农熵校准零日/未知攻击告警阈值；
+   - **Stage III（动态模糊门控元融合 + OOD 启发式告警）**：融合最小高斯核距离与预测熵，在正常验证集 99% 分位设置异常阈值；该阈值尚未用独立未知攻击集验证；
    - **单图 ONNX 生产导出**：将 Stage I~III 完整打包为仅 **9.21 MB** 的 `nids_afcm_moe.onnx`，与 PyTorch 输出最大绝对偏差仅 $1.19 \times 10^{-7} \sim 3.58 \times 10^{-7}$。
 
 5. **实时流检测服务与现代 SOC 监控看板** ([runtime/](src/nids/runtime/), [index.html](src/nids/web/index.html))
@@ -37,7 +42,9 @@
 
 ---
 
-## v1.0 真实数据集基准实测表现（RTX 3060 GPU，累计 959,477 条流量）
+## v1.0.0 历史基准快照（RTX 3060 GPU，累计 959,477 条流量）
+
+下表保留自 `v1.0.0` 提交的历史 JSON。它使用上节所述代理/非完全统一列语义，且维护分支未重新训练模型，因此仅用于历史追踪，不应作为 v1.0.1 或在线 Zeek 的重新验证结果。
 
 | 评测集 | 测试样本量 | Accuracy | Macro-F1 | Weighted-F1 | 攻击检出率 (DR) | 误报率 (FPR) | ROC-AUC | PR-AUC |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -64,7 +71,7 @@ NIDS/
 ├── src/nids/                            # Python 核心包（特征、多数据集适配、AFCM-MoE、ONNX、API/看板、CLI）
 ├── tests/                               # Pytest 自动化测试套件（含 C++/Python 与 PyTorch/ONNX 对齐测试）
 ├── scripts/                             # Visual Studio 构建脚本、零落盘流式预处理与基准训练脚本
-├── artifacts/                           # v1.0 实测报告与模型检查点元数据
+├── artifacts/                           # v1.0.0 历史报告与检查点元数据（不含可加载权重）
 └── docs/                                # 系统架构、实测基准报告与 Zeek 部署指南
 ```
 
@@ -72,32 +79,49 @@ NIDS/
 
 ## 快速开始
 
-### 1. 编译并测试 C++20 核心引擎（Visual Studio MSVC）
+### 1. 安装 Python 环境
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[dev]"
+```
+
+### 2. 编译并测试 C++20 核心引擎
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_cpp.ps1 -Config Release
 # 如需直接调用 Visual Studio IDE 打开工程：
 powershell -ExecutionPolicy Bypass -File scripts\build_cpp.ps1 -Config Release -OpenIDE
 ```
 
-### 2. 启动实时 SOC 监控看板与检测 API
+Linux/macOS 可直接使用 CMake。脚本会读取 `NIDS_VS_ROOT`，或用 `vswhere` 自动定位 Visual Studio。
+
+### 3. 生成一个可运行的演示检查点
 ```powershell
-.\.venv\Scripts\nids.exe serve --model-dir artifacts\checkpoints\latest --host 127.0.0.1 --port 8088
+.\.venv\Scripts\nids.exe train --dataset synthetic --max-samples 1200 `
+  --config-path configs\smoke.yaml --save-dir artifacts\checkpoints\demo
+```
+
+### 4. 启动实时 SOC 监控看板与检测 API
+```powershell
+.\.venv\Scripts\nids.exe serve --model-dir artifacts\checkpoints\demo --host 127.0.0.1 --port 8088
 # 浏览器访问 http://127.0.0.1:8088
 ```
 
-### 3. 回放 Zeek JSONL 流量日志并生成 ECS 告警
+### 5. 回放 Zeek JSONL 流量日志并生成 ECS 告警
 ```powershell
 .\.venv\Scripts\python.exe scripts\generate_sample_zeek.py
-.\.venv\Scripts\nids.exe replay --input-file logs\sample_zeek.jsonl --model-dir artifacts\checkpoints\latest --alert-log logs\alerts.ecs.jsonl
+.\.venv\Scripts\nids.exe replay --input-file logs\sample_zeek.jsonl --model-dir artifacts\checkpoints\demo --alert-log logs\alerts.ecs.jsonl
 ```
 
-### 4. 从本地原始归档流式构建数据集并复现训练
+### 6. 从本地原始归档构建数据并训练真实模型
 ```powershell
 .\.venv\Scripts\python.exe scripts\prepare_local_datasets.py --source-dir "<本地数据集目录>"
 .\.venv\Scripts\python.exe scripts\train_benchmark.py
 ```
 
-### 5. 运行全套测试与代码规范检查
+### 7. 运行全套测试与代码规范检查
 ```powershell
 .\.venv\Scripts\pytest.exe
 .\.venv\Scripts\ruff.exe check src tests scripts
@@ -106,6 +130,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_cpp.ps1 -Config Release -
 ---
 
 ## 技术文档导航
+- [v1.0.1 维护说明、修复范围与保留限制 (docs/MAINTENANCE_V1.0.1.md)](docs/MAINTENANCE_V1.0.1.md)
 - [系统架构与数学原理 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
 - [v1.0 实测性能基准报告 (docs/BENCHMARK_REPORT.md)](docs/BENCHMARK_REPORT.md)
 - [Zeek 6/7/8 部署与流量接入指南 (docs/ZEEK_DEPLOYMENT.md)](docs/ZEEK_DEPLOYMENT.md)

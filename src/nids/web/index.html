@@ -160,6 +160,15 @@
   <script>
     const alertsCache = [];
 
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
     async function fetchHealth() {
       try {
         const res = await fetch('/api/health');
@@ -183,9 +192,9 @@
         const pct = Math.round((val / maxVal) * 100);
         return `
           <div class="bar-row">
-            <span class="mono" style="overflow:hidden;text-overflow:ellipsis">${label}</span>
+            <span class="mono" style="overflow:hidden;text-overflow:ellipsis">${escapeHtml(label)}</span>
             <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${colorFn(label)}"></div></div>
-            <span class="mono" style="text-align:right">${val}</span>
+            <span class="mono" style="text-align:right">${escapeHtml(val)}</span>
           </div>`;
       }).join('');
     }
@@ -214,12 +223,12 @@
         const m = a.afcm_moe;
         return `
           <tr>
-            <td class="mono">${(a['@timestamp'] || '').slice(11, 19)}</td>
-            <td><span class="badge sev-${sev}">${sev}</span></td>
-            <td style="font-weight:600">${t.classification}${t.is_zero_day_anomaly ? ' ⚡OOD' : ''}</td>
-            <td class="mono">${a.source.ip}:${a.source.port}</td>
-            <td class="mono">${a.destination.ip}:${a.destination.port}</td>
-            <td class="mono">${a.network.transport}/${a.network.protocol}</td>
+            <td class="mono">${escapeHtml((a['@timestamp'] || '').slice(11, 19))}</td>
+            <td><span class="badge sev-${escapeHtml(sev)}">${escapeHtml(sev)}</span></td>
+            <td style="font-weight:600">${escapeHtml(t.classification)}${t.is_zero_day_anomaly ? ' ⚡OOD' : ''}</td>
+            <td class="mono">${escapeHtml(a.source.ip)}:${escapeHtml(a.source.port)}</td>
+            <td class="mono">${escapeHtml(a.destination.ip)}:${escapeHtml(a.destination.port)}</td>
+            <td class="mono">${escapeHtml(a.network.transport)}/${escapeHtml(a.network.protocol)}</td>
             <td class="mono">${(t.confidence * 100).toFixed(1)}%</td>
             <td class="mono">${t.ood_score.toFixed(2)}</td>
             <td class="mono">#${m.dominant_cluster}</td>

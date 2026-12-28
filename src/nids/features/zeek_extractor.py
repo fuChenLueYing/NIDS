@@ -157,13 +157,13 @@ class ZeekStreamExtractor:
         psh_cnt = sum(1.0 for c in history if c in "Dd")
         urg_cnt = sum(1.0 for c in history if c in "Qq")
 
-        win2s_dst_cnt = float(max(self._dst_conn[resp_h], int(rec.get("win2s_dst_conn_cnt", -1))))
-        win2s_dst_syn = float(max(self._dst_syn[resp_h], int(rec.get("win2s_dst_syn_err_cnt", -1))))
-        win2s_dst_rej = float(max(self._dst_rej[resp_h], int(rec.get("win2s_dst_rej_err_cnt", -1))))
-        win2s_src_cnt = float(max(self._src_conn[orig_h], int(rec.get("win2s_src_conn_cnt", -1))))
-        win2s_src_dports = float(
-            max(len(self._src_dports[orig_h]), int(rec.get("win2s_src_uniq_dport_cnt", -1)))
-        )
+        # 以事件级滑动队列为唯一权威来源。Zeek 的 &create_expire 汇总不是严格滑动窗口，
+        # 不能通过 max() 混入，否则陈旧计数会污染训练/推理特征。
+        win2s_dst_cnt = float(self._dst_conn[resp_h])
+        win2s_dst_syn = float(self._dst_syn[resp_h])
+        win2s_dst_rej = float(self._dst_rej[resp_h])
+        win2s_src_cnt = float(self._src_conn[orig_h])
+        win2s_src_dports = float(len(self._src_dports[orig_h]))
 
         host_tot = self._recent_host_total[resp_h]
         win100_same_srv_rate = (

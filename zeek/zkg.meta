@@ -2,6 +2,6 @@
 description = Zeek 6/7/8 Telemetry & Feature Extraction Package for AFCM-MoE NIDS
 tags = nids, machine-learning, intrusion-detection, feature-extraction, json, afcm-moe
 script_dir = scripts
-version = 1.0.0
+version = 1.0.1
 depends =
   zeek >=6.0.0

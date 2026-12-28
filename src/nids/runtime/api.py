@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections import Counter, deque
 from pathlib import Path
@@ -11,16 +12,12 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from nids import __version__
 from nids.datasets.synthetic import generate_zeek_records
 from nids.runtime.detector import DetectionResult, RealtimeNidsDetector
+from nids.validation import ZeekDetectRequest
 
 _WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
-
-
-class ZeekDetectRequest(BaseModel):
-    """REST 检测请求体（支持单条或批量 Zeek JSON 连接流）。"""
-
-    records: list[dict[str, Any]] = Field(..., min_length=1)
 
 
 class DemoReplayRequest(BaseModel):
@@ -115,17 +112,29 @@ def create_app(
 ) -> FastAPI:
     """构建 NIDS v1.0 FastAPI 应用实例。"""
     app = FastAPI(
-        title="NIDS v1.0 (AFCM-MoE + Zeek)",
-        version="1.0.0",
+        title=f"NIDS v{__version__} (AFCM-MoE + Zeek)",
+        version=__version__,
         description="基于核自适应模糊聚类与残差通道注意力混合专家网络的实时网络入侵检测系统",
     )
 
+    @app.middleware("http")
+    async def add_security_headers(request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     store = TelemetryStore(max_alerts=500, alert_log_path=alert_log_path)
     detector_box: dict[str, RealtimeNidsDetector | None] = {"instance": None}
+    startup_error: str | None = None
 
     ckpt = Path(model_dir)
     if (ckpt / "model_meta.json").exists():
-        detector_box["instance"] = RealtimeNidsDetector(ckpt)
+        try:
+            detector_box["instance"] = RealtimeNidsDetector(ckpt)
+        except FileNotFoundError as exc:
+            startup_error = str(exc)
 
     def _get_detector() -> RealtimeNidsDetector:
         det = detector_box["instance"]
@@ -147,9 +156,10 @@ def create_app(
         det = detector_box["instance"]
         return {
             "status": "ok" if det is not None else "model_not_loaded",
-            "version": "1.0.0",
+            "version": __version__,
             "backend": det.backend if det else "none",
             "model_dir": str(ckpt),
+            "detail": startup_error if det is None else None,
             "num_features": len(det.preprocessor.feature_names) if det else 0,
             "num_clusters": det.meta["arch_config"]["num_clusters"] if det else 0,
             "classes": det.class_names if det else [],
@@ -172,7 +182,7 @@ def create_app(
     @app.post("/api/detect/zeek")
     async def detect_zeek(req: ZeekDetectRequest) -> dict[str, Any]:
         det = _get_detector()
-        results = det.detect_zeek_batch(req.records)
+        results = await asyncio.to_thread(det.detect_zeek_batch, req.records)
         ecs_events = await store.ingest(results)
         return {
             "processed": len(ecs_events),
@@ -184,7 +194,7 @@ def create_app(
     async def replay_demo(req: DemoReplayRequest) -> dict[str, Any]:
         det = _get_detector()
         records, _ = generate_zeek_records(num_records=req.num_records, seed=req.seed)
-        results = det.detect_zeek_batch(records)
+        results = await asyncio.to_thread(det.detect_zeek_batch, records)
         await store.ingest(results)
         return {
             "replayed": len(results),

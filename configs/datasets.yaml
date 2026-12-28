@@ -6,8 +6,8 @@ taxonomy:
   # 统一 10 大现代网络威胁分类体系（兼容跨数据集联合训练与实时 Zeek 部署）
   classes:
     - Benign           # 0: 正常业务流量
-    - DoS_DDoS         # 1: 拒绝服务与分布式反射放大 DDoS（SYN/UDP/DNS/NTP/LDAP/SSDP/HOIC/LOIC/Hulk 等）
-    - Reconnaissance   # 2: 网络侦察与端口扫描（Reconnaissance/Portmap/PortScan）
+    - DoS_DDoS         # 1: 拒绝服务与分布式反射放大 DDoS（SYN/UDP/DNS/NTP/LDAP/SSDP/HOIC/LOIC/Hulk/Portmap 等）
+    - Reconnaissance   # 2: 网络侦察与端口扫描（Reconnaissance/PortScan）
     - Exploits         # 3: 漏洞利用、Shellcode 与内网渗透（Exploits/Shellcode/Infiltration）
     - Fuzzers          # 4: 模糊测试与协议畸形注入
     - BruteForce       # 5: 暴力破解（SSH/FTP-BruteForce/Patator）

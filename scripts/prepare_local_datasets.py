@@ -31,7 +31,7 @@ def main() -> None:
     parser.add_argument(
         "--source-dir",
         type=Path,
-        default=Path(r"C:\Users\LLJ\Desktop\sjj"),
+        default=Path("data/raw"),
         help="包含 UNSW_NB15 / CIC-DDoS2019 / CIC-IDS-2018 的源目录",
     )
     parser.add_argument(

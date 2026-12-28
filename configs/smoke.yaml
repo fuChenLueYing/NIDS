@@ -1,0 +1,33 @@
+project:
+  name: "NIDS-Smoke-Demo"
+  version: "1.0.1"
+  seed: 42
+  device: "cpu"
+
+features:
+  mode: "canonical"
+  scaler: "robust"
+
+afcm:
+  num_clusters: 4
+  max_iter: 40
+  sample_size: 2048
+  use_cpp_accelerator: false
+
+model:
+  expert_hidden_dim: 48
+  expert_num_blocks: 1
+  fusion_hidden_dim: 48
+
+training:
+  expert_epochs: 3
+  fusion_epochs: 3
+  batch_size: 128
+  use_amp: false
+
+ood:
+  percentile_threshold: 99.0
+
+runtime:
+  host: "127.0.0.1"
+  port: 8088

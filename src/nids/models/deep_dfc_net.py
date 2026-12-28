@@ -179,23 +179,34 @@ class DeepDfcNeuralBranch(nn.Module):
         x_val_benign: torch.Tensor,
         mask_val_benign: torch.Tensor,
     ) -> None:
-        """在验证集正常流量上校准 Deep-DFC 正常原型安全锚点、半径与距离 Z-Score 基准。"""
+        """在验证集正常流量上校准 Deep-DFC 正常原型安全锚点、各向异性半径、自适应熵门限与距离 Z-Score 基准。"""
         if x_val_benign.numel() == 0:
             return
         self.eval()
         device = next(self.parameters()).device
         zs: list[torch.Tensor] = []
         ds: list[torch.Tensor] = []
+        es: list[torch.Tensor] = []
+        pbs: list[torch.Tensor] = []
         bs = 2048
         for i in range(0, x_val_benign.size(0), bs):
             xb = x_val_benign[i : i + bs].to(device)
             mb = mask_val_benign[i : i + bs].to(device)
-            _, _, _, min_bd, _, _, z = self(xb, mb)
+            _, probs, _, min_bd, f_ent, _, z = self(xb, mb)
             zs.append(z.cpu())
             ds.append(min_bd.cpu())
+            es.append(f_ent.cpu())
+            pbs.append(probs[:, 0].cpu())
         z_all = torch.cat(zs, dim=0)
         d_all = torch.cat(ds, dim=0)
-        self.dfc.calibrate_benign_anchors(z_all, percentile=95.0)
+        e_all = torch.cat(es, dim=0)
+        pb_all = torch.cat(pbs, dim=0)
+        self.dfc.calibrate_benign_anchors(
+            z_all,
+            fuzzy_entropy_benign=e_all,
+            benign_probs_val=pb_all,
+            percentile=95.0,
+        )
         self.benign_dist_mean.copy_(d_all.mean().to(device))
         self.benign_dist_std.copy_(torch.clamp(d_all.std(unbiased=False), min=1e-4).to(device))
 
@@ -318,13 +329,31 @@ class OnnxDeepDfcSession:
         self,
         features: np.ndarray,
         missing_mask: np.ndarray,
+        batch_size: int = 4096,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """批量推理，返回 (logits, probs, memberships, min_benign_dist, fuzzy_entropy, benign_pool_mass, embedding)。"""
+        """分块批量推理，避免超大批量一次性触发 ONNX Runtime 中间缓冲区 OOM，同时提升 L3 缓存命中率。
+
+        Returns:
+            (logits, probs, memberships, min_benign_dist, fuzzy_entropy, benign_pool_mass, embedding)
+        """
         x = np.asarray(features, dtype=np.float32)
         m = np.asarray(missing_mask, dtype=np.float32)
         if x.ndim == 1:
             x = x.reshape(1, -1)
         if m.ndim == 1:
             m = m.reshape(1, -1)
-        outs = self.session.run(None, {"features": x, "missing_mask": m})
-        return tuple(outs)  # type: ignore[return-value]
+        n = x.shape[0]
+        if n <= batch_size:
+            outs = self.session.run(None, {"features": x, "missing_mask": m})
+            return tuple(outs)  # type: ignore[return-value]
+
+        chunks: list[list[np.ndarray]] = [[] for _ in range(7)]
+        for start in range(0, n, batch_size):
+            end = min(start + batch_size, n)
+            outs = self.session.run(
+                None,
+                {"features": np.ascontiguousarray(x[start:end]), "missing_mask": np.ascontiguousarray(m[start:end])},
+            )
+            for k in range(7):
+                chunks[k].append(np.asarray(outs[k]))
+        return tuple(np.concatenate(c, axis=0) for c in chunks)  # type: ignore[return-value]

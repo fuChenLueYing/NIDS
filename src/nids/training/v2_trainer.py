@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,7 +65,19 @@ class V2TrainingArtifacts:
     onnx_path: Path | None = None
     onnx_max_diff: float = 0.0
     train_seconds: float = 0.0
+    conformal_test_audit: dict[str, Any] = field(default_factory=dict)
     val_calibration_bundle: dict[str, np.ndarray] = field(default_factory=dict)
+
+
+def _wilson_ci(successes: int, total: int, z: float = 1.959964) -> tuple[float, float]:
+    """计算二项比例（如 Conformal 经验覆盖率）的 95% Wilson 置信区间。"""
+    if total <= 0:
+        return (0.0, 1.0)
+    p = successes / float(total)
+    denom = 1.0 + z * z / total
+    center = (p + z * z / (2.0 * total)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z * z / (4.0 * total)) / total)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
 
 
 class DeepDfcCascadeTrainer:
@@ -126,28 +139,42 @@ class DeepDfcCascadeTrainer:
         use_amp = bool(tr_cfg.use_amp and self.device.type == "cuda")
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
-        train_ds = TensorDataset(
-            torch.from_numpy(x_tr_dl),
-            torch.from_numpy(m_tr),
-            torch.from_numpy(y_tr),
+        use_gpu_resident = (
+            self.device.type == "cuda"
+            and (x_tr_dl.nbytes + m_tr.nbytes + x_va_dl.nbytes + m_va.nbytes) < 600 * 1024 * 1024
         )
-        val_ds = TensorDataset(
-            torch.from_numpy(x_va_dl),
-            torch.from_numpy(m_va),
-            torch.from_numpy(y_va),
-        )
-        train_loader = DataLoader(
-            train_ds,
-            batch_size=v2.deep_batch_size,
-            shuffle=True,
-            drop_last=False,
-            pin_memory=(self.device.type == "cuda"),
-        )
-        val_loader = DataLoader(
-            val_ds,
-            batch_size=max(v2.deep_batch_size * 2, 2048),
-            shuffle=False,
-        )
+        if use_gpu_resident:
+            x_tr_gpu = torch.from_numpy(x_tr_dl).to(self.device)
+            m_tr_gpu = torch.from_numpy(m_tr).to(self.device)
+            y_tr_gpu = torch.from_numpy(y_tr).to(self.device)
+            x_va_gpu = torch.from_numpy(x_va_dl).to(self.device)
+            m_va_gpu = torch.from_numpy(m_va).to(self.device)
+            n_tr_gpu = x_tr_gpu.size(0)
+            n_va_gpu = x_va_gpu.size(0)
+            val_bs = max(v2.deep_batch_size * 2, 2048)
+        else:
+            train_ds = TensorDataset(
+                torch.from_numpy(x_tr_dl),
+                torch.from_numpy(m_tr),
+                torch.from_numpy(y_tr),
+            )
+            val_ds = TensorDataset(
+                torch.from_numpy(x_va_dl),
+                torch.from_numpy(m_va),
+                torch.from_numpy(y_va),
+            )
+            train_loader = DataLoader(
+                train_ds,
+                batch_size=v2.deep_batch_size,
+                shuffle=True,
+                drop_last=False,
+                pin_memory=(self.device.type == "cuda"),
+            )
+            val_loader = DataLoader(
+                val_ds,
+                batch_size=max(v2.deep_batch_size * 2, 2048),
+                shuffle=False,
+            )
 
         best_val_score = -1.0
         best_state = copy.deepcopy(model.state_dict())
@@ -155,28 +182,54 @@ class DeepDfcCascadeTrainer:
 
         for _epoch in range(v2.deep_epochs):
             model.train()
-            for xb, mb, yb in train_loader:
-                xb = xb.to(self.device, non_blocking=True)
-                mb = mb.to(self.device, non_blocking=True)
-                yb = yb.to(self.device, non_blocking=True)
+            if use_gpu_resident:
+                perm = torch.randperm(n_tr_gpu, device=self.device)
+                for start in range(0, n_tr_gpu, v2.deep_batch_size):
+                    idx_b = perm[start : start + v2.deep_batch_size]
+                    xb = x_tr_gpu[idx_b]
+                    mb = m_tr_gpu[idx_b]
+                    yb = y_tr_gpu[idx_b]
 
-                optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", enabled=use_amp):
-                    out = model.forward_detailed(xb, mb)
-                    loss = compute_deep_dfc_training_loss(
-                        out=out,
-                        targets=yb,
-                        cls_criterion=cls_criterion,
-                        dfc_criterion=dfc_criterion,
-                        model=model,
-                        tabm_member_weight=v2.tabm_member_loss_weight,
-                        dfc_loss_weight=v2.dfc_loss_weight,
-                    )
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
-                scaler.step(optimizer)
-                scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        out = model.forward_detailed(xb, mb)
+                        loss = compute_deep_dfc_training_loss(
+                            out=out,
+                            targets=yb,
+                            cls_criterion=cls_criterion,
+                            dfc_criterion=dfc_criterion,
+                            model=model,
+                            tabm_member_weight=v2.tabm_member_loss_weight,
+                            dfc_loss_weight=v2.dfc_loss_weight,
+                        )
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+            else:
+                for xb, mb, yb in train_loader:
+                    xb = xb.to(self.device, non_blocking=True)
+                    mb = mb.to(self.device, non_blocking=True)
+                    yb = yb.to(self.device, non_blocking=True)
+
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", enabled=use_amp):
+                        out = model.forward_detailed(xb, mb)
+                        loss = compute_deep_dfc_training_loss(
+                            out=out,
+                            targets=yb,
+                            cls_criterion=cls_criterion,
+                            dfc_criterion=dfc_criterion,
+                            model=model,
+                            tabm_member_weight=v2.tabm_member_loss_weight,
+                            dfc_loss_weight=v2.dfc_loss_weight,
+                        )
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+                    scaler.step(optimizer)
+                    scaler.update()
 
             scheduler.step()
 
@@ -184,11 +237,18 @@ class DeepDfcCascadeTrainer:
             model.eval()
             val_preds: list[np.ndarray] = []
             with torch.no_grad():
-                for xb, mb, _ in val_loader:
-                    xb = xb.to(self.device, non_blocking=True)
-                    mb = mb.to(self.device, non_blocking=True)
-                    logits, _, _, _, _, _, _ = model(xb, mb)
-                    val_preds.append(torch.argmax(logits, dim=-1).cpu().numpy())
+                if use_gpu_resident:
+                    for start in range(0, n_va_gpu, val_bs):
+                        xb = x_va_gpu[start : start + val_bs]
+                        mb = m_va_gpu[start : start + val_bs]
+                        logits, _, _, _, _, _, _ = model(xb, mb)
+                        val_preds.append(torch.argmax(logits, dim=-1).cpu().numpy())
+                else:
+                    for xb, mb, _ in val_loader:
+                        xb = xb.to(self.device, non_blocking=True)
+                        mb = mb.to(self.device, non_blocking=True)
+                        logits, _, _, _, _, _, _ = model(xb, mb)
+                        val_preds.append(torch.argmax(logits, dim=-1).cpu().numpy())
             y_va_hat = np.concatenate(val_preds)
             mf1 = float(f1_score(y_va, y_va_hat, average="macro", zero_division=0))
             wf1 = float(f1_score(y_va, y_va_hat, average="weighted", zero_division=0))
@@ -248,19 +308,31 @@ class DeepDfcCascadeTrainer:
         seed = self.config.project.seed
         set_global_seed(seed)
 
-        # 1. 严格分层切分训练子集与独立校准/验证集（绝不触碰测试集）
+        # 1. 严格四划分：将训练数据拆分为三份互不重叠子集（外加完全留出的测试集）
+        #   - fit_idx (~74%) : 仅用于预处理器拟合、Stage-0、GBDT 与 Deep-DFC 权重训练
+        #   - val_idx (~13%) : 仅用于模型早停选模、Stage-0 阈值、Meta-Fusion 权重与 Deep-DFC 锚点校准
+        #   - cal_idx (~13%) : 训练与模型选择全程完全不可见的独立校准集，专门用于 Split Conformal 有限样本校准
         val_ratio = self.config.training.val_split
+        holdout_ratio = min(max(val_ratio * 1.6, 0.20), 0.34)
         indices = np.arange(len(bundle.y_train))
         _, counts = np.unique(bundle.y_train, return_counts=True)
-        strat = bundle.y_train if np.all(counts >= 2) and len(counts) > 1 else None
-        tr_idx, va_idx = train_test_split(
-            indices, test_size=val_ratio, random_state=seed, stratify=strat
+        strat_all = bundle.y_train if np.all(counts >= 4) and len(counts) > 1 else None
+        tr_idx, hold_idx = train_test_split(
+            indices, test_size=holdout_ratio, random_state=seed, stratify=strat_all
+        )
+        y_hold = bundle.y_train[hold_idx]
+        _, h_counts = np.unique(y_hold, return_counts=True)
+        strat_hold = y_hold if np.all(h_counts >= 2) and len(h_counts) > 1 else None
+        va_idx, cal_idx = train_test_split(
+            hold_idx, test_size=0.5, random_state=seed + 1, stratify=strat_hold
         )
 
         x_tr_raw = bundle.x_train[tr_idx]
         y_tr = bundle.y_train[tr_idx]
         x_va_raw = bundle.x_train[va_idx]
         y_va = bundle.y_train[va_idx]
+        x_cal_raw = bundle.x_train[cal_idx]
+        y_cal = bundle.y_train[cal_idx]
         x_te_raw = bundle.x_test
         y_te = bundle.y_test
 
@@ -281,8 +353,10 @@ class DeepDfcCascadeTrainer:
 
         x_tr_gbdt = preprocessor.transform_for_gbdt(x_tr_raw)
         x_va_gbdt = preprocessor.transform_for_gbdt(x_va_raw)
+        x_cal_gbdt = preprocessor.transform_for_gbdt(x_cal_raw)
         x_tr_dl, m_tr = preprocessor.transform_with_mask(x_tr_raw)
         x_va_dl, m_va = preprocessor.transform_with_mask(x_va_raw)
+        x_cal_dl, m_cal = preprocessor.transform_with_mask(x_cal_raw)
 
         v2 = self.config.v2
 
@@ -339,14 +413,15 @@ class DeepDfcCascadeTrainer:
             num_classes=bundle.num_classes,
         )
 
-        # 6. 独立验证集温度校准异构元融合 + 几何 OOD 基线
+        # 6. 验证集 (val_idx) 拟合温度校准元融合与 OOD 基线；完全未见校准集 (cal_idx) 专门拟合 Split Conformal
         if verbose:
             console.print(
-                "[bold yellow]Phase 4/4[/bold yellow] 独立验证集温度校准融合 & ONNX 单图导出..."
+                "[bold yellow]Phase 4/4[/bold yellow] 验证集温度校准融合 + 独立校准集 Split Conformal + ONNX 导出..."
             )
         p_va_lgbm = gbdt_branch.predict_lgbm_proba(x_va_gbdt)
         p_va_cb = gbdt_branch.predict_catboost_proba(x_va_gbdt)
         p_va_dfc, d_va_dfc, e_va_dfc = self._infer_deep_numpy(neural_branch, x_va_dl, m_va)
+        exc_va = preprocessor.compute_input_exceedance(x_va_raw)
 
         meta_fusion = CalibratedMetaFusion().fit(
             p_lgbm=p_va_lgbm,
@@ -355,26 +430,32 @@ class DeepDfcCascadeTrainer:
             y_val=y_va,
             min_benign_dist=d_va_dfc,
             fuzzy_entropy=e_va_dfc,
+            input_exceedance=exc_va,
             ood_percentile=self.config.ood.percentile_threshold,
         )
-        p_va_fused = meta_fusion.fuse(p_va_lgbm, p_va_cb, p_va_dfc)
-        ood_va_scores = meta_fusion.compute_ood_score(d_va_dfc, e_va_dfc)
 
-        # 标定 Split Conformal 零日安全拒识护栏 & PSI 概念漂移基线
+        # 在模型训练、早停与元融合全程绝对未见的独立 cal_idx 上计算 Split Conformal 分位数
+        p_cal_lgbm = gbdt_branch.predict_lgbm_proba(x_cal_gbdt)
+        p_cal_cb = gbdt_branch.predict_catboost_proba(x_cal_gbdt)
+        p_cal_dfc, d_cal_dfc, e_cal_dfc = self._infer_deep_numpy(neural_branch, x_cal_dl, m_cal)
+        exc_cal = preprocessor.compute_input_exceedance(x_cal_raw)
+        p_cal_fused = meta_fusion.fuse(p_cal_lgbm, p_cal_cb, p_cal_dfc)
+        ood_cal_scores = meta_fusion.compute_ood_score(d_cal_dfc, e_cal_dfc, input_exceedance=exc_cal)
+
         conformal_guard = SplitConformalGuardrail(alpha=v2.conformal_alpha).fit(
-            probs_cal=p_va_fused,
-            y_cal=y_va,
-            ood_scores_cal=ood_va_scores,
+            probs_cal=p_cal_fused,
+            y_cal=y_cal,
+            ood_scores_cal=ood_cal_scores,
         )
-        va_conf_dec = conformal_guard.evaluate(p_va_fused, ood_scores=ood_va_scores)
-        va_sigmas = np.maximum(
-            (d_va_dfc - meta_fusion.ood_dist_mean) / max(meta_fusion.ood_dist_std, 1e-4),
+        cal_conf_dec = conformal_guard.evaluate(p_cal_fused, ood_scores=ood_cal_scores)
+        cal_sigmas = np.maximum(
+            (d_cal_dfc - meta_fusion.ood_dist_mean) / max(meta_fusion.ood_dist_std, 1e-4),
             0.0,
         )
         drift_monitor = OnlineDriftMonitor(bundle.feature_names).fit_baseline(
             x_tr_dl,
-            baseline_abstain_rate=float(np.mean(va_conf_dec.is_abstained)),
-            baseline_proto_sigma=float(np.mean(va_sigmas)),
+            baseline_abstain_rate=float(np.mean(cal_conf_dec.is_abstained)),
+            baseline_proto_sigma=float(np.mean(cal_sigmas)),
         )
         if verbose:
             console.print(
@@ -382,7 +463,7 @@ class DeepDfcCascadeTrainer:
                 f"CatBoost={meta_fusion.w_catboost:.3f}, "
                 f"Deep-DFC={meta_fusion.w_deep_dfc:.3f}, "
                 f"Temp={meta_fusion.temperature:.3f}, "
-                f"Conformal q_hat={conformal_guard.q_hat:.4f} (alpha={v2.conformal_alpha})"
+                f"独立 Conformal (n={len(y_cal)}) q_hat={conformal_guard.q_hat:.4f} (alpha={v2.conformal_alpha})"
             )
 
         # 7. 可选持久化与 ONNX 单图导出验证
@@ -468,17 +549,51 @@ class DeepDfcCascadeTrainer:
                 "pr_auc": brep.binary_pr_auc,
             }
 
+        # 在严格留出测试集上审计 Split Conformal 真实经验覆盖率、95% Wilson CI 与各类拒识率
+        te_conf = conformal_guard.evaluate(full_pred.probs, ood_scores=full_pred.ood_score)
+        covered = sum(
+            1 for i in range(len(y_te)) if int(y_te[i]) in te_conf.prediction_sets[i]
+        )
+        cov_rate = covered / max(len(y_te), 1)
+        cov_lo, cov_hi = _wilson_ci(covered, len(y_te))
+        per_cls_abstain: dict[str, float] = {}
+        for cls_id in sorted(int(c) for c in np.unique(y_te)):
+            mask_c = y_te == cls_id
+            cname = (
+                bundle.class_names[cls_id] if cls_id < len(bundle.class_names) else f"class_{cls_id}"
+            )
+            per_cls_abstain[cname] = round(float(np.mean(te_conf.is_abstained[mask_c])), 6)
+
+        conformal_test_audit: dict[str, Any] = {
+            "alpha": v2.conformal_alpha,
+            "target_coverage": round(1.0 - v2.conformal_alpha, 4),
+            "calibration_samples": int(len(y_cal)),
+            "test_samples": int(len(y_te)),
+            "empirical_coverage": round(cov_rate, 6),
+            "coverage_wilson_95ci": [round(cov_lo, 6), round(cov_hi, 6)],
+            "avg_prediction_set_size": round(float(np.mean(te_conf.set_sizes)), 4),
+            "overall_abstain_rate": round(float(np.mean(te_conf.is_abstained)), 6),
+            "per_class_abstain_rate": per_cls_abstain,
+        }
+
         train_seconds = time.perf_counter() - t0
 
         if ckpt_dir is not None:
             extra: dict[str, Any] = {
                 "dataset": bundle.dataset_name,
                 "feature_names": bundle.feature_names,
+                "split_sizes": {
+                    "fit": int(len(y_tr)),
+                    "val": int(len(y_va)),
+                    "conformal_cal": int(len(y_cal)),
+                    "test": int(len(y_te)),
+                },
                 "onnx_max_diff": onnx_max_diff,
                 "train_seconds": round(train_seconds, 2),
                 "early_exit_rate_test": round(fast_pred.early_exit_rate, 6),
                 "conformal_alpha": v2.conformal_alpha,
                 "conformal_q_hat": round(conformal_guard.q_hat, 6),
+                "conformal_test_audit": conformal_test_audit,
                 "branch_ablation": branch_reports,
             }
             cascade.save(ckpt_dir, extra_meta=extra)
@@ -495,6 +610,7 @@ class DeepDfcCascadeTrainer:
                 f"DR={eval_report.binary_detection_rate:.4f} | "
                 f"FPR={eval_report.binary_false_positive_rate:.4f} | "
                 f"AUC={eval_report.binary_roc_auc:.4f} | "
+                f"ConformalCov={cov_rate:.4f} [{cov_lo:.4f},{cov_hi:.4f}] | "
                 f"Stage0-Exit={fast_pred.early_exit_rate:.1%} (Fast-F1={eval_report_fast.macro_f1:.4f})"
             )
 
@@ -508,10 +624,13 @@ class DeepDfcCascadeTrainer:
             onnx_path=onnx_path,
             onnx_max_diff=onnx_max_diff,
             train_seconds=train_seconds,
+            conformal_test_audit=conformal_test_audit,
             val_calibration_bundle={
-                "y_val": y_va,
-                "probs_val": p_va_fused,
-                "min_benign_dist_val": d_va_dfc,
-                "fuzzy_entropy_val": e_va_dfc,
+                "y_cal": y_cal,
+                "probs_cal": p_cal_fused,
+                "min_benign_dist_cal": d_cal_dfc,
+                "fuzzy_entropy_cal": e_cal_dfc,
+                "input_exc_cal": exc_cal,
+                "ood_scores_cal": ood_cal_scores,
             },
         )

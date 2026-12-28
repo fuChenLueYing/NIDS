@@ -46,13 +46,18 @@ def test_plr_tabm_and_selective_ssm_shapes_and_missing_mask() -> None:
     assert torch.all(torch.isfinite(member_logits))
 
     ssm = FeatureGroupSelectiveSsm(in_features=CANONICAL_FEATURE_DIM, d_model=32, d_state=8)
-    h_ssm = ssm(x, mask)
+    x_req = x.clone().requires_grad_(True)
+    h_ssm = ssm(x_req, mask)
     assert h_ssm.shape == (16, 64)
     assert torch.all(torch.isfinite(h_ssm))
 
+    # 验证双向 SSM 对首尾特征组均具有非零梯度（反向池化覆盖全序列）
     loss = member_logits.sum() + h_ssm.sum()
     loss.backward()
     assert tabm.plr.frequencies.grad is not None
+    assert x_req.grad is not None
+    assert float(x_req.grad[:, :12].abs().sum().item()) > 0.0
+    assert float(x_req.grad[:, 69:].abs().sum().item()) > 0.0
 
 
 def test_deep_dfc_dual_pool_and_anti_poisoning_ema_guard() -> None:
@@ -61,6 +66,8 @@ def test_deep_dfc_dual_pool_and_anti_poisoning_ema_guard() -> None:
     layer = DeepDfcPrototypeLayer(
         in_dim=48, metric_dim=16, num_benign_prototypes=4, num_attack_prototypes=6
     )
+    # 验证具备真正的逐原型逐维各向异性精度参数 (P, metric_dim)
+    assert layer.raw_diag_prec.shape == (10, 16)
     h = torch.randn(32, 48)
     y = torch.zeros(32, dtype=torch.long)
     y[16:] = 1
@@ -74,18 +81,20 @@ def test_deep_dfc_dual_pool_and_anti_poisoning_ema_guard() -> None:
     loss = loss_fn(out, y, layer.prototypes, layer.num_benign)
     assert torch.isfinite(loss) and float(loss.item()) >= 0.0
 
-    # 校准正常锚点与半径
+    # 校准正常锚点、各向异性安全半径与自适应门限
     z_clean = layer.prototypes[:4].detach().repeat(8, 1) + 0.05 * torch.randn(32, 16)
     layer.calibrate_benign_anchors(z_clean, percentile=95.0)
     anchor_before = layer.anchor_prototypes.clone()
 
-    # 1. 构造高置信、低熵、位于安全半径内的温和漂移正常流（16维每维 +0.04 => L2=0.16 < 0.25*1.25）
+    # 1. 构造高置信、低熵、位于安全半径内的温和漂移正常流 -> 应被 EMA 温和吸收且漂移受限
     z_drift_benign = layer.prototypes[0].detach().unsqueeze(0).repeat(12, 1) + 0.04
     rep_ok = layer.update_benign_prototypes_ema(
         z_batch=z_drift_benign,
         benign_probs=torch.full((12,), 0.995),
         fuzzy_entropy=torch.full((12,), 0.20),
         ema_decay=0.05,
+        min_benign_prob=0.95,
+        max_fuzzy_entropy=0.65,
         max_anchor_drift=0.30,
     )
     assert rep_ok.accepted_count > 0
@@ -97,6 +106,8 @@ def test_deep_dfc_dual_pool_and_anti_poisoning_ema_guard() -> None:
         z_batch=z_poison,
         benign_probs=torch.cat([torch.full((4,), 0.70), torch.full((6,), 0.995)]),
         fuzzy_entropy=torch.cat([torch.full((4,), 0.20), torch.full((3,), 0.90), torch.full((3,), 0.15)]),
+        min_benign_prob=0.95,
+        max_fuzzy_entropy=0.65,
     )
     assert rep_poison.accepted_count == 0
     assert rep_poison.rejected_low_confidence == 4
@@ -195,6 +206,11 @@ def test_end_to_end_v2_deep_dfc_hybrid_cascade_training_and_reload(tmp_path: Pat
     assert "lgbm" in artifacts.branch_reports
     assert "catboost" in artifacts.branch_reports
     assert "deep_dfc" in artifacts.branch_reports
+    # 验证严格四划分下的留出 Split Conformal 经验覆盖率审计与 95% Wilson CI
+    audit = artifacts.conformal_test_audit
+    assert audit["calibration_samples"] > 0
+    assert 0.85 <= audit["empirical_coverage"] <= 1.0
+    assert len(audit["coverage_wilson_95ci"]) == 2
 
     # 验证零 pickle 重新加载（ONNX 生产模式）与训练时预测严格一致
     reloaded = DeepDfcHybridCascade.load(ckpt_dir, prefer_onnx=True, device="cpu")

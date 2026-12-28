@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modern-nids"
-version = "2.0.0"
+version = "2.0.1"
 description = "Deep-DFC Hybrid Cascade Network Intrusion Detection System (Zeek 7/8 + C++20 + LightGBM/CatBoost + PLR-TabM + Deep-DFC + Temporal-SSM + Conformal + TreeSHAP)"
 readme = "README.md"
 requires-python = ">=3.11"

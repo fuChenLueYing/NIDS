@@ -1,17 +1,17 @@
 {
   "model_name": "NIDS v2.0 Deep-DFC Hybrid Cascade (Early-Exit)",
   "dataset_name": "cicids2018_canonical",
-  "num_samples": 84496,
-  "accuracy": 0.93305,
-  "macro_f1": 0.872672,
-  "weighted_f1": 0.927015,
-  "binary_detection_rate": 0.915653,
-  "binary_false_positive_rate": 0.020985,
-  "binary_f1": 0.943117,
-  "binary_roc_auc": 0.987298,
-  "binary_pr_auc": 0.987386,
-  "inference_latency_ms_per_1k": 94.8944,
-  "throughput_flows_per_sec": 10538.03,
+  "num_samples": 82823,
+  "accuracy": 0.879236,
+  "macro_f1": 0.818339,
+  "weighted_f1": 0.878207,
+  "binary_detection_rate": 0.921617,
+  "binary_false_positive_rate": 0.028513,
+  "binary_f1": 0.941888,
+  "binary_roc_auc": 0.984524,
+  "binary_pr_auc": 0.985131,
+  "inference_latency_ms_per_1k": 157.3404,
+  "throughput_flows_per_sec": 6355.65,
   "active_classes": [
     "Benign",
     "DoS_DDoS",
@@ -22,90 +22,90 @@
   ],
   "per_class": {
     "Benign": {
-      "precision": 0.9352,
-      "recall": 0.979,
-      "f1": 0.9566,
-      "support": 46842
+      "precision": 0.9389,
+      "recall": 0.9715,
+      "f1": 0.9549,
+      "support": 45838
     },
     "DoS_DDoS": {
-      "precision": 0.9839,
-      "recall": 0.9419,
-      "f1": 0.9625,
-      "support": 20433
+      "precision": 0.9896,
+      "recall": 0.7124,
+      "f1": 0.8284,
+      "support": 19940
     },
     "Exploits": {
-      "precision": 0.6566,
-      "recall": 0.3686,
-      "f1": 0.4721,
-      "support": 5000
+      "precision": 0.6207,
+      "recall": 0.4298,
+      "f1": 0.5079,
+      "support": 4877
     },
     "BruteForce": {
-      "precision": 0.87,
-      "recall": 0.962,
-      "f1": 0.9137,
-      "support": 8239
+      "precision": 0.588,
+      "recall": 0.9821,
+      "f1": 0.7356,
+      "support": 8212
     },
     "WebAttack": {
-      "precision": 0.9237,
-      "recall": 0.9397,
-      "f1": 0.9316,
-      "support": 232
+      "precision": 0.9078,
+      "recall": 0.8603,
+      "f1": 0.8834,
+      "support": 229
     },
     "Malware_Bot": {
       "precision": 0.9997,
-      "recall": 0.9992,
-      "f1": 0.9995,
-      "support": 3750
+      "recall": 1.0,
+      "f1": 0.9999,
+      "support": 3727
     }
   },
   "confusion_matrix": [
     [
-      45859,
-      2,
-      963,
-      0,
-      18,
-      0
-    ],
-    [
-      4,
-      19246,
-      0,
-      1183,
-      0,
-      0
-    ],
-    [
-      3155,
-      0,
-      1843,
+      44531,
+      5,
+      1281,
       1,
+      20,
+      0
+    ],
+    [
+      84,
+      14205,
+      0,
+      5651,
+      0,
+      0
+    ],
+    [
+      2780,
+      0,
+      2096,
+      0,
       0,
       1
     ],
     [
-      1,
-      312,
-      0,
-      7926,
-      0,
-      0
-    ],
-    [
-      13,
-      0,
-      1,
-      0,
-      218,
-      0
-    ],
-    [
       3,
+      144,
+      0,
+      8065,
+      0,
+      0
+    ],
+    [
+      32,
+      0,
+      0,
+      0,
+      197,
+      0
+    ],
+    [
       0,
       0,
       0,
       0,
-      3747
+      0,
+      3727
     ]
   ]
 }

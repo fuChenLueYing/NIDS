@@ -252,3 +252,44 @@ def test_all_adapters_76dim_zero_collision_and_fusion(tmp_path: Path) -> None:
     combined = combine_canonical_bundles([b_unsw, b_ddos, b_ids18])
     assert combined.num_features == CANONICAL_FEATURE_DIM
     assert not np.any(np.isinf(combined.x_train))
+
+
+def test_offline_temporal_context_is_strictly_causal_and_chronological_split() -> None:
+    """验证离线 2s/10s 上下文严格因果（绝不使用未来流）以及带 Embargo 的按时间顺序切分无重叠。"""
+    from nids.datasets.cicddos2019 import _compute_temporal_context
+    from nids.datasets.cicids2018 import chronological_purged_split
+
+    # 构造同一秒内到达的 5 条发往同一目标的流，第 0 条绝不能看到第 1~4 条未来流！
+    df_seq = pd.DataFrame(
+        {
+            "Timestamp": [
+                "2018-12-01 10:00:00.100000",
+                "2018-12-01 10:00:00.400000",
+                "2018-12-01 10:00:00.800000",
+                "2018-12-01 10:00:01.200000",
+                "2018-12-01 10:00:03.500000",  # 超过 2s，前 4 条全部过期
+            ],
+            "Source IP": ["10.0.0.1"] * 5,
+            "Destination IP": ["192.168.1.10"] * 5,
+            "Destination Port": [80, 81, 82, 83, 84],
+            "SYN Flag Count": [1, 1, 1, 1, 0],
+            "ACK Flag Count": [0, 0, 0, 0, 1],
+            "RST Flag Count": [0, 0, 0, 0, 0],
+        }
+    )
+    ctx = _compute_temporal_context(df_seq)
+    # 严格因果计数应依次为 1, 2, 3, 4, 1（若使用固定桶或非因果，第 0 条会看到未来而 > 1！）
+    assert np.allclose(ctx["win2s_dst_conn_cnt"], [1.0, 2.0, 3.0, 4.0, 1.0])
+    assert np.allclose(ctx["win2s_dst_syn_err_rate"], [1.0, 1.0, 1.0, 1.0, 0.0])
+
+    # 验证 chronological_purged_split 满足测试集时间戳严格晚于训练集且遵守 10s 隔离带
+    n = 100
+    ts = np.arange(n, dtype=np.float64) * 2.0  # 0..198 秒
+    x = np.arange(n, dtype=np.float32).reshape(-1, 1)
+    y = np.zeros(n, dtype=np.int64)
+    mem = np.zeros(n, dtype=np.int32)
+    x_tr, x_te, _, _ = chronological_purged_split(x, y, ts, mem, test_ratio=0.25, embargo_sec=10.0)
+    max_tr_ts = float(np.max(x_tr)) * 2.0
+    min_te_ts = float(np.min(x_te)) * 2.0
+    assert min_te_ts > max_tr_ts + 10.0
+

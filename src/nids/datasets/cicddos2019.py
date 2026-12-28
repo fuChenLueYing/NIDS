@@ -205,11 +205,138 @@ def _fast_parse_timestamps_sec(ts_series: pd.Series) -> np.ndarray:
     return np.where(valid, unit_ns / 1e9, np.nan)
 
 
-def _compute_temporal_context(df: pd.DataFrame) -> dict[str, np.ndarray]:
-    """在未降采样原始流块上按真实 Timestamp（零标签访问）向量化提取 2s 并发密度与 10s 归纳图谱上下文。
+def _causal_group_window_stats(
+    ts_sec: np.ndarray,
+    valid_ts: np.ndarray,
+    group_codes: np.ndarray,
+    window_sec: float,
+    syn_only: np.ndarray | None = None,
+    rst: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """O(N log N) 全向量化严格因果滚动窗 [t - W, t] 统计（仅看过去与当前流，绝不使用未来流）。
 
-    全程使用 Cython 向量化分组（杜绝 Python transform('nunique') 瓶颈），仅使用时间戳、目的端口、
-    TCP 标志与（若有）IP 拓扑度数，绝不读取标签列。
+    与 C++20 `StreamFeatureAggregator` 的因果淘汰语义严格等价。
+    """
+    n = len(ts_sec)
+    cnt_out = np.full(n, np.nan, dtype=np.float64)
+    syn_out = np.full(n, np.nan, dtype=np.float64) if syn_only is not None else None
+    rst_out = np.full(n, np.nan, dtype=np.float64) if rst is not None else None
+
+    valid_idx = np.flatnonzero(valid_ts)
+    if len(valid_idx) == 0:
+        return cnt_out, syn_out, rst_out
+
+    v_ts = ts_sec[valid_idx]
+    v_grp = group_codes[valid_idx].astype(np.int64)
+    # 稳定排序：按 (group_code, ts, 原始顺序)，确保同时间戳按到达顺序严格因果累计
+    order = np.lexsort((np.arange(len(valid_idx)), v_ts, v_grp))
+    s_idx = valid_idx[order]
+    s_ts = v_ts[order]
+    s_grp = v_grp[order]
+
+    # 计算每个分组在排序数组中的起始边界，防跨组越界
+    grp_change = np.empty(len(s_grp), dtype=bool)
+    grp_change[0] = True
+    grp_change[1:] = s_grp[1:] != s_grp[:-1]
+    grp_starts = np.maximum.accumulate(np.where(grp_change, np.arange(len(s_grp)), 0))
+
+    # 利用组偏移构造单调递增复合键，单次向量化 searchsorted 找到 [t_i - W, t_i] 的最左因果索引
+    ts_base = float(np.min(s_ts))
+    rel_ts = s_ts - ts_base
+    span = max(float(np.max(rel_ts)) + window_sec + 100.0, 1e6)
+    comp = s_grp.astype(np.float64) * (span * 2.0) + rel_ts
+    left = np.searchsorted(comp, comp - window_sec, side="left")
+    left = np.maximum(left, grp_starts)
+
+    pos = np.arange(len(s_idx), dtype=np.int64)
+    counts = (pos - left + 1).astype(np.float64)
+    cnt_out[s_idx] = counts
+
+    if syn_only is not None and syn_out is not None:
+        s_syn = syn_only[s_idx]
+        csum_syn = np.concatenate([[0.0], np.cumsum(s_syn)])
+        syn_sum = csum_syn[pos + 1] - csum_syn[left]
+        syn_out[s_idx] = syn_sum / np.maximum(counts, 1.0)
+
+    if rst is not None and rst_out is not None:
+        s_rst = rst[s_idx]
+        csum_rst = np.concatenate([[0.0], np.cumsum(s_rst)])
+        rst_sum = csum_rst[pos + 1] - csum_rst[left]
+        rst_out[s_idx] = rst_sum / np.maximum(counts, 1.0)
+
+    return cnt_out, syn_out, rst_out
+
+
+def _causal_unique_partner_count(
+    ts_sec: np.ndarray,
+    valid_ts: np.ndarray,
+    group_codes: np.ndarray,
+    partner_codes: np.ndarray,
+    window_sec: float,
+    eval_indices: np.ndarray | None = None,
+) -> np.ndarray:
+    """均摊 O(N) 精确严格因果滚动窗 [t - W, t] 内每组唯一对端数（如 2s 唯一目的端口数、10s 出度/入度）。
+
+    采用与 C++20 `StreamFeatureAggregator` 完全一致的双指针 + 引用计数字典淘汰算法，
+    单次线性扫描完成全块统计，避免高并发 DDoS 长窗口重复切片排序，且绝不读取未来记录。
+    """
+    _ = eval_indices  # 均摊 O(N) 线性扫描无需子集切片，直接产出全块精确因果计数
+    n = len(ts_sec)
+    out = np.full(n, np.nan, dtype=np.float64)
+    valid_idx = np.flatnonzero(valid_ts)
+    if len(valid_idx) == 0:
+        return out
+
+    v_ts = ts_sec[valid_idx]
+    v_grp = group_codes[valid_idx].astype(np.int64)
+    v_ptr = partner_codes[valid_idx].astype(np.int64)
+    order = np.lexsort((np.arange(len(valid_idx)), v_ts, v_grp))
+    s_idx = valid_idx[order]
+    s_ts = v_ts[order].tolist()
+    s_grp = v_grp[order].tolist()
+    s_ptr = v_ptr[order].tolist()
+
+    m = len(s_idx)
+    res = np.empty(m, dtype=np.float64)
+    refcnt: dict[int, int] = {}
+    left = 0
+    cur_grp = s_grp[0]
+
+    for right in range(m):
+        g = s_grp[right]
+        if g != cur_grp:
+            refcnt.clear()
+            left = right
+            cur_grp = g
+
+        t_now = s_ts[right]
+        p_now = s_ptr[right]
+        refcnt[p_now] = refcnt.get(p_now, 0) + 1
+
+        cutoff = t_now - window_sec
+        while left < right and s_ts[left] < cutoff:
+            p_old = s_ptr[left]
+            c = refcnt[p_old] - 1
+            if c <= 0:
+                del refcnt[p_old]
+            else:
+                refcnt[p_old] = c
+            left += 1
+
+        res[right] = float(len(refcnt))
+
+    out[s_idx] = res
+    return out
+
+
+def _compute_temporal_context(
+    df: pd.DataFrame,
+    eval_indices: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """在未降采样原始流块上按真实 Timestamp 提取严格因果滚动窗 [t-2s, t] / [t-10s, t] 上下文。
+
+    严格因果保证：第 i 条流仅使用到达时间在 [t_i - W, t_i] 且不晚于自身的历史记录，
+    绝不访问任何未来记录或标签列，与在线 C++20 `StreamFeatureAggregator` 语义一致。
     """
     n = len(df)
     ctx: dict[str, np.ndarray] = {}
@@ -225,9 +352,6 @@ def _compute_temporal_context(df: pd.DataFrame) -> dict[str, np.ndarray]:
     if float(valid_ts.mean()) < 0.5:
         return ctx
 
-    bucket_2s = np.where(valid_ts, np.floor(ts_sec / 2.0), -1.0).astype(np.int64)
-    bucket_10s = np.where(valid_ts, np.floor(ts_sec / 10.0), -1.0).astype(np.int64)
-
     dst_port = np.clip(
         _pick_numeric(df, ("Destination Port", "Dst Port"), default=0.0), 0.0, 65535.0
     ).astype(np.int64)
@@ -240,86 +364,57 @@ def _compute_temporal_context(df: pd.DataFrame) -> dict[str, np.ndarray]:
     src_ip = _pick_str_opt(df, ("Source IP", "Src IP"))
     dst_ip = _pick_str_opt(df, ("Destination IP", "Dst IP"))
 
-    work = pd.DataFrame(
-        {
-            "b2": bucket_2s,
-            "b10": bucket_10s,
-            "dport": dst_port,
-            "syn_only": is_syn_only,
-            "rst": is_rst,
-        }
-    )
-
     if dst_ip is not None and src_ip is not None:
-        work["src_ip"] = pd.Categorical(src_ip).codes
-        work["dst_ip"] = pd.Categorical(dst_ip).codes
+        src_codes = pd.Categorical(src_ip).codes.astype(np.int64)
+        dst_codes = pd.Categorical(dst_ip).codes.astype(np.int64)
 
-        # 2s 目的主机聚合（全 Cython 数值分组）
-        g_dst = work.groupby(["b2", "dst_ip"], sort=False)
-        dst_cnt = g_dst["dport"].transform("size").to_numpy(dtype=np.float64)
-        dst_syn_rate = g_dst["syn_only"].transform("mean").to_numpy(dtype=np.float64)
-        dst_rst_rate = g_dst["rst"].transform("mean").to_numpy(dtype=np.float64)
-
-        # 2s 源主机聚合与唯一目的端口比（drop_duplicates + size 替代慢速 transform('nunique')）
-        src_cnt = work.groupby(["b2", "src_ip"], sort=False)["dport"].transform("size").to_numpy(dtype=np.float64)
-        uniq_sp = (
-            work[["b2", "src_ip", "dport"]]
-            .drop_duplicates()
-            .groupby(["b2", "src_ip"], sort=False)
-            .size()
-            .rename("_u_dp")
+        # 2s 严格因果目的主机窗口
+        dst_cnt, dst_syn_rate, dst_rst_rate = _causal_group_window_stats(
+            ts_sec, valid_ts, dst_codes, window_sec=2.0, syn_only=is_syn_only, rst=is_rst
         )
-        src_uniq_dport = (
-            work[["b2", "src_ip"]]
-            .merge(uniq_sp, on=["b2", "src_ip"], how="left")["_u_dp"]
-            .to_numpy(dtype=np.float64)
+        # 2s 严格因果源主机窗口与唯一目的端口比
+        src_cnt, _, _ = _causal_group_window_stats(ts_sec, valid_ts, src_codes, window_sec=2.0)
+        src_uniq_dp = _causal_unique_partner_count(
+            ts_sec, valid_ts, src_codes, dst_port, window_sec=2.0, eval_indices=eval_indices
         )
-        src_uniq_dport_rate = np.clip(src_uniq_dport / np.maximum(src_cnt, 1.0), 0.0, 1.0)
+        src_uniq_dport_rate = np.clip(src_uniq_dp / np.maximum(src_cnt, 1.0), 0.0, 1.0)
 
-        # 2s 同目的主机同目的端口集中度
-        dst_same_port = (
-            work.groupby(["b2", "dst_ip", "dport"], sort=False)["b2"]
-            .transform("size")
-            .to_numpy(dtype=np.float64)
+        # 2s 严格因果同目的主机同目的端口集中度
+        dst_port_pair = dst_codes * 70000 + dst_port
+        dst_same_port, _, _ = _causal_group_window_stats(
+            ts_sec, valid_ts, dst_port_pair, window_sec=2.0
         )
         same_srv_rate = np.clip(dst_same_port / np.maximum(dst_cnt, 1.0), 0.0, 1.0)
 
-        # 10s 无身份归纳主机图谱（源出度 + 目的入度，全向量化 merge）
-        uniq_edges = work[["b10", "src_ip", "dst_ip"]].drop_duplicates()
-        out_tbl = uniq_edges.groupby(["b10", "src_ip"], sort=False).size().rename("_out_d")
-        in_tbl = uniq_edges.groupby(["b10", "dst_ip"], sort=False).size().rename("_in_d")
-        out_deg = (
-            work[["b10", "src_ip"]]
-            .merge(out_tbl, on=["b10", "src_ip"], how="left")["_out_d"]
-            .to_numpy(dtype=np.float64)
+        # 10s 严格因果无身份归纳主机图谱（源出度 + 目的入度）
+        out_deg = _causal_unique_partner_count(
+            ts_sec, valid_ts, src_codes, dst_codes, window_sec=10.0, eval_indices=eval_indices
         )
-        in_deg = (
-            work[["b10", "dst_ip"]]
-            .merge(in_tbl, on=["b10", "dst_ip"], how="left")["_in_d"]
-            .to_numpy(dtype=np.float64)
+        in_deg = _causal_unique_partner_count(
+            ts_sec, valid_ts, dst_codes, src_codes, window_sec=10.0, eval_indices=eval_indices
         )
         fanout = np.log1p(out_deg) + np.log1p(in_deg)
 
-        ctx["win2s_dst_conn_cnt"] = np.where(valid_ts, dst_cnt, np.nan)
-        ctx["win2s_dst_syn_err_rate"] = np.where(valid_ts, dst_syn_rate, np.nan)
-        ctx["win2s_dst_rej_err_rate"] = np.where(valid_ts, dst_rst_rate, np.nan)
-        ctx["win2s_src_conn_cnt"] = np.where(valid_ts, src_cnt, np.nan)
-        ctx["win2s_src_uniq_dport_rate"] = np.where(valid_ts, src_uniq_dport_rate, np.nan)
-        ctx["win100_dst_same_srv_rate"] = np.where(valid_ts, same_srv_rate, np.nan)
-        ctx["win10s_inductive_host_fanout"] = np.where(valid_ts, fanout, np.nan)
+        ctx["win2s_dst_conn_cnt"] = dst_cnt
+        ctx["win2s_dst_syn_err_rate"] = dst_syn_rate if dst_syn_rate is not None else np.full(n, np.nan)
+        ctx["win2s_dst_rej_err_rate"] = dst_rst_rate if dst_rst_rate is not None else np.full(n, np.nan)
+        ctx["win2s_src_conn_cnt"] = src_cnt
+        ctx["win2s_src_uniq_dport_rate"] = src_uniq_dport_rate
+        ctx["win100_dst_same_srv_rate"] = same_srv_rate
+        ctx["win10s_inductive_host_fanout"] = fanout
     else:
-        g_win_port = work.groupby(["b2", "dport"], sort=False)
-        port_cnt = g_win_port["b2"].transform("size").to_numpy(dtype=np.float64)
-        port_syn_rate = g_win_port["syn_only"].transform("mean").to_numpy(dtype=np.float64)
-        port_rst_rate = g_win_port["rst"].transform("mean").to_numpy(dtype=np.float64)
-
-        win_tot = work.groupby("b2", sort=False)["b2"].transform("size").to_numpy(dtype=np.float64)
+        # 仅含 Timestamp 无 IP（如 CSE-CIC-IDS2018 9/10 文件）：按严格因果 [t-2s, t] 统计同目的端口与全局突发
+        port_cnt, port_syn_rate, port_rst_rate = _causal_group_window_stats(
+            ts_sec, valid_ts, dst_port, window_sec=2.0, syn_only=is_syn_only, rst=is_rst
+        )
+        all_group = np.zeros(n, dtype=np.int64)
+        win_tot, _, _ = _causal_group_window_stats(ts_sec, valid_ts, all_group, window_sec=2.0)
         same_srv_rate = np.clip(port_cnt / np.maximum(win_tot, 1.0), 0.0, 1.0)
 
-        ctx["win2s_dst_conn_cnt"] = np.where(valid_ts, port_cnt, np.nan)
-        ctx["win2s_dst_syn_err_rate"] = np.where(valid_ts, port_syn_rate, np.nan)
-        ctx["win2s_dst_rej_err_rate"] = np.where(valid_ts, port_rst_rate, np.nan)
-        ctx["win100_dst_same_srv_rate"] = np.where(valid_ts, same_srv_rate, np.nan)
+        ctx["win2s_dst_conn_cnt"] = port_cnt
+        ctx["win2s_dst_syn_err_rate"] = port_syn_rate if port_syn_rate is not None else np.full(n, np.nan)
+        ctx["win2s_dst_rej_err_rate"] = port_rst_rate if port_rst_rate is not None else np.full(n, np.nan)
+        ctx["win100_dst_same_srv_rate"] = same_srv_rate
 
     return ctx
 
@@ -599,15 +694,21 @@ def stream_sample_cic_zip_to_canonical(
     chunksize: int = 120_000,
     seed: int = 42,
     skip_members: tuple[str, ...] = (),
-) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
-    """零落盘流式读取 `.zip` 内全部 CICFlowMeter CSV，先在原始块内计算 2s/10s 上下文再分层采样为 76 维 float32。
+    return_metadata: bool = False,
+) -> (
+    tuple[np.ndarray, np.ndarray, dict[str, int]]
+    | tuple[np.ndarray, np.ndarray, dict[str, int], np.ndarray, np.ndarray]
+):
+    """零落盘流式读取 `.zip` 内全部 CICFlowMeter CSV，在原始块内计算严格因果 2s/10s 上下文再分层采样为 76 维 float32。
 
-    额外磁盘占用为 0 字节，保留全部稀缺子攻击（WebAttack / Infiltration / Bot / Portmap 等），
-    并保留完整的 2s 时间窗并发上下文与原生 NaN 语义。
+    当 `return_metadata=True` 时，额外返回每条样本的 `(timestamps_sec, member_ids)`，供调用方执行
+    带时间隔离带 (Embargo) 的严格按时间顺序切分 (Chronological Split)。
     """
     rng = np.random.default_rng(seed)
     x_chunks: list[np.ndarray] = []
     y_chunks: list[np.ndarray] = []
+    ts_chunks: list[np.ndarray] = []
+    mem_chunks: list[np.ndarray] = []
     global_raw_counts: Counter[str] = Counter()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -620,7 +721,7 @@ def stream_sample_cic_zip_to_canonical(
             and not any(s.lower() in info.filename.lower() for s in skip_members)
         ]
 
-        for info in sorted(members, key=lambda i: i.file_size):
+        for mem_idx, info in enumerate(sorted(members, key=lambda i: i.file_size)):
             member_benign_taken = 0
             with zf.open(info, "r") as head_fh:
                 header_line = head_fh.readline().decode("utf-8", errors="replace").strip()
@@ -690,9 +791,9 @@ def stream_sample_cic_zip_to_canonical(
                             break
                         continue
 
-                    # 关键：在完整未降采样 chunk 上计算真实 2s/10s 无身份时间上下文，再切片给采样行
-                    full_ctx = _compute_temporal_context(chunk)
                     keep = np.concatenate(selected_indices)
+                    # 关键：在完整未降采样 chunk 上按严格因果滚动窗 [t-W, t] 计算上下文，绝不访问未来流
+                    full_ctx = _compute_temporal_context(chunk, eval_indices=keep)
                     sub_ctx = {k: v[keep] for k, v in full_ctx.items()}
 
                     sub_df = chunk.iloc[keep].reset_index(drop=True)
@@ -702,14 +803,29 @@ def stream_sample_cic_zip_to_canonical(
                     x_chunks.append(x_sub)
                     y_chunks.append(y_sub)
 
+                    if return_metadata:
+                        ts_col = _pick_str_opt(sub_df, ("Timestamp",))
+                        if ts_col is not None:
+                            ts_sub = _fast_parse_timestamps_sec(ts_col)
+                        else:
+                            ts_sub = np.arange(len(sub_df), dtype=np.float64) + chunk_idx * float(chunksize)
+                        ts_chunks.append(ts_sub)
+                        mem_chunks.append(np.full(len(sub_df), mem_idx, dtype=np.int32))
+
     if not x_chunks:
         raise RuntimeError(f"未能从归档 {zip_path} 中提取到有效样本")
 
-    return (
-        np.vstack(x_chunks).astype(np.float32, copy=False),
-        np.concatenate(y_chunks).astype(np.int64, copy=False),
-        dict(global_raw_counts),
-    )
+    x_all = np.vstack(x_chunks).astype(np.float32, copy=False)
+    y_all = np.concatenate(y_chunks).astype(np.int64, copy=False)
+    if return_metadata:
+        return (
+            x_all,
+            y_all,
+            dict(global_raw_counts),
+            np.concatenate(ts_chunks).astype(np.float64, copy=False),
+            np.concatenate(mem_chunks).astype(np.int32, copy=False),
+        )
+    return x_all, y_all, dict(global_raw_counts)
 
 
 def save_processed_bundle_npz(bundle: DatasetBundle, npz_path: str | Path) -> Path:

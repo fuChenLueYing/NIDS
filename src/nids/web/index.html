@@ -196,6 +196,22 @@
   <script>
     const alertsCache = [];
     let emaEnabled = false;
+    const VALID_SEV = new Set(['critical', 'high', 'medium', 'low', 'info']);
+
+    // 严格 HTML 实体转义，彻底杜绝不可信流量字段（IP / URI / 服务 / 特征名）引发存储型 XSS
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function safeSev(sev) {
+      const s = String(sev || 'low').toLowerCase();
+      return VALID_SEV.has(s) ? s : 'low';
+    }
 
     async function fetchHealth() {
       try {
@@ -241,11 +257,13 @@
       }
       el.innerHTML = entries.map(([label, val]) => {
         const pct = Math.round((val / maxVal) * 100);
+        const safeLabel = escapeHtml(label);
+        const safeVal = Number(val) || 0;
         return `
           <div class="bar-row">
-            <span class="mono" style="overflow:hidden;text-overflow:ellipsis">${label}</span>
+            <span class="mono" style="overflow:hidden;text-overflow:ellipsis">${safeLabel}</span>
             <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${colorFn(label)}"></div></div>
-            <span class="mono" style="text-align:right">${val}</span>
+            <span class="mono" style="text-align:right">${safeVal}</span>
           </div>`;
       }).join('');
     }
@@ -296,9 +314,10 @@
             const c = Number(f.contribution || 0);
             const pct = Math.min(100, Math.round((Math.abs(c) / maxAbs) * 100));
             const color = c >= 0 ? '#f87171' : '#38bdf8';
+            const safeFeat = escapeHtml(f.feature);
             return `
               <div class="shap-item">
-                <span class="mono" title="${f.feature}">${f.feature}</span>
+                <span class="mono" title="${safeFeat}">${safeFeat}</span>
                 <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${color}"></div></div>
                 <span class="mono" style="text-align:right;color:${color}">${c >= 0 ? '+' : ''}${c.toFixed(2)}</span>
               </div>`;
@@ -308,15 +327,15 @@
       panel.innerHTML = `
         <div class="explain-meta">
           <div style="font-weight:700;color:var(--text);margin-bottom:4px">
-            ${t.classification} · <span class="mono" style="color:var(--purple)">${mitre.tactic_id || '-'} / ${mitre.technique_id || '-'}</span>
+            ${escapeHtml(t.classification)} · <span class="mono" style="color:var(--purple)">${escapeHtml(mitre.tactic_id || '-')} / ${escapeHtml(mitre.technique_id || '-')}</span>
           </div>
-          <div style="color:var(--muted);font-size:12px">${mitre.tactic_name || ''} — ${mitre.technique_name || ''}</div>
-          <div style="margin-top:8px;color:var(--text)">${exp.summary || '基于 Deep-DFC 几何距离与双范式融合判定'}</div>
+          <div style="color:var(--muted);font-size:12px">${escapeHtml(mitre.tactic_name || '')} — ${escapeHtml(mitre.technique_name || '')}</div>
+          <div style="margin-top:8px;color:var(--text)">${escapeHtml(exp.summary || '基于 Deep-DFC 几何距离与双范式融合判定')}</div>
           <div class="mono" style="margin-top:6px;font-size:11.5px;color:var(--accent)">
-            偏离正常原型: ${(dfc.proto_deviation_sigma || 0).toFixed(2)}σ | 模糊熵: ${(dfc.fuzzy_entropy || 0).toFixed(3)} | 保形集合大小: ${t.conformal_set_size ?? 1}
+            偏离正常原型: ${(Number(dfc.proto_deviation_sigma) || 0).toFixed(2)}σ | 模糊熵: ${(Number(dfc.fuzzy_entropy) || 0).toFixed(3)} | 保形集合大小: ${Number(t.conformal_set_size ?? 1)}
           </div>
         </div>
-        <div style="font-weight:600;color:var(--text);margin-bottom:8px">Top-5 特征贡献 (${exp.method || 'TreeSHAP'})</div>
+        <div style="font-weight:600;color:var(--text);margin-bottom:8px">Top-5 特征贡献 (${escapeHtml(exp.method || 'TreeSHAP')})</div>
         ${shapHtml}
       `;
     }
@@ -325,19 +344,22 @@
       const tbody = document.getElementById('alerts-body');
       document.getElementById('alert-count').textContent = `${list.length} 条近期告警`;
       tbody.innerHTML = list.slice(0, 80).map((a, idx) => {
-        const sev = a.event.severity_label || 'low';
+        const sev = safeSev(a.event && a.event.severity_label);
         const t = a.threat || {};
         const dfc = a.deep_dfc || {};
         const mitre = t.mitre_attck || {};
+        const src = a.source || {};
+        const dst = a.destination || {};
+        const clsText = escapeHtml(t.classification) + (t.is_conformal_abstain ? ' 🛡ABSTAIN' : (t.is_zero_day_anomaly ? ' ⚡OOD' : ''));
         return `
           <tr onclick="showExplain(${idx})">
-            <td class="mono">${(a['@timestamp'] || '').slice(11, 19)}</td>
-            <td><span class="badge sev-${sev}">${sev}</span></td>
-            <td style="font-weight:600">${t.classification}${t.is_conformal_abstain ? ' 🛡ABSTAIN' : (t.is_zero_day_anomaly ? ' ⚡OOD' : '')}</td>
-            <td class="mono" style="color:var(--purple)">${mitre.technique_id || '-'}</td>
-            <td class="mono">${a.source.ip}:${a.source.port} → ${a.destination.ip}:${a.destination.port}</td>
-            <td class="mono">${((t.confidence || 0) * 100).toFixed(1)}%</td>
-            <td class="mono">${(dfc.proto_deviation_sigma || 0).toFixed(1)}σ / ${(dfc.fuzzy_entropy || 0).toFixed(2)}</td>
+            <td class="mono">${escapeHtml((a['@timestamp'] || '').slice(11, 19))}</td>
+            <td><span class="badge sev-${sev}">${escapeHtml(sev)}</span></td>
+            <td style="font-weight:600">${clsText}</td>
+            <td class="mono" style="color:var(--purple)">${escapeHtml(mitre.technique_id || '-')}</td>
+            <td class="mono">${escapeHtml(src.ip)}:${Number(src.port) || 0} → ${escapeHtml(dst.ip)}:${Number(dst.port) || 0}</td>
+            <td class="mono">${((Number(t.confidence) || 0) * 100).toFixed(1)}%</td>
+            <td class="mono">${(Number(dfc.proto_deviation_sigma) || 0).toFixed(1)}σ / ${(Number(dfc.fuzzy_entropy) || 0).toFixed(2)}</td>
           </tr>`;
       }).join('');
       if (list.length > 0) showExplain(0);

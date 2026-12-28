@@ -204,6 +204,37 @@ class FlowFeaturePreprocessor:
         scaled, _ = self.transform_with_mask(x)
         return scaled
 
+    def compute_input_exceedance(self, x: np.ndarray) -> np.ndarray:
+        """计算原始特征超出训练集分位数范围的输入空间稳健越界异常分（防止神经网络 clip/周期折叠漏检极端 OOD）。
+
+        对每个观测到的有限特征值，衡量其超出 [clip_low_, clip_high_] 边界的相对对数幅度，
+        并结合训练期观测率极低列的突发激活，输出非负越界分 (N,) float32。
+        """
+        if not self.fitted_:
+            raise RuntimeError("FlowFeaturePreprocessor 尚未拟合，请先调用 fit()")
+        assert self.clip_low_ is not None and self.clip_high_ is not None
+
+        arr = self._to_2d_float64_preserve_nan(x)
+        finite = np.isfinite(arr)
+        span = np.maximum(self.clip_high_ - self.clip_low_, 1.0)
+
+        above = np.where(finite, np.maximum(arr - self.clip_high_[None, :], 0.0), 0.0)
+        below = np.where(finite, np.maximum(self.clip_low_[None, :] - arr, 0.0), 0.0)
+        rel_exc = np.log1p((above + below) / span[None, :])
+
+        # 若某特征在训练集极少出现 (observed_rate < 0.005) 却突然在测试流激活（如未知新协议字段），附加轻度异常脉冲
+        novel_presence = np.zeros_like(rel_exc)
+        if self.observed_rate_ is not None:
+            rare_cols = self.observed_rate_ < 0.005
+            if np.any(rare_cols):
+                novel_presence[:, rare_cols] = finite[:, rare_cols].astype(np.float64) * 1.5
+
+        per_feat = rel_exc + novel_presence
+        # 融合所有维度的均方根越界与最大单维越界，避免单维噪声同时灵敏捕捉多维畸变
+        rms_exc = np.sqrt(np.mean(per_feat * per_feat, axis=1))
+        max_exc = np.max(per_feat, axis=1)
+        return (rms_exc + 0.35 * max_exc).astype(np.float32)
+
     def fit_transform(self, x: np.ndarray) -> np.ndarray:
         """拟合并转换训练集特征。"""
         return self.fit(x).transform(x)

@@ -3,11 +3,12 @@
 from nids.runtime.api import create_app
 from nids.runtime.conformal import ConformalDecision, SplitConformalGuardrail
 from nids.runtime.detector import DetectionResult, RealtimeNidsDetector
-from nids.runtime.drift import OnlineDriftMonitor
+from nids.runtime.drift import AdwinDetector, OnlineDriftMonitor
 from nids.runtime.explain import ThreatExplainer
 from nids.runtime.stream import replay_zeek_jsonl, run_live_watcher, tail_zeek_log
 
 __all__ = [
+    "AdwinDetector",
     "ConformalDecision",
     "SplitConformalGuardrail",
     "OnlineDriftMonitor",

@@ -117,13 +117,25 @@ class AfcmMoeTrainer:
         )
         scaler = torch.amp.GradScaler(enabled=self.use_amp)
 
-        train_loader = self._make_loader(
-            x_tr.astype(np.float32),
-            y_tr.astype(np.int64),
-            sample_w_tr.astype(np.float32),
-            batch_size=cfg.batch_size,
-            shuffle=True,
+        use_gpu_resident = (
+            self.device.type == "cuda"
+            and (x_tr.nbytes + x_val.nbytes) < 500 * 1024 * 1024
         )
+        if use_gpu_resident:
+            x_tr_g = torch.from_numpy(x_tr.astype(np.float32, copy=False)).to(self.device)
+            y_tr_g = torch.from_numpy(y_tr.astype(np.int64, copy=False)).to(self.device)
+            w_tr_g = torch.from_numpy(sample_w_tr.astype(np.float32, copy=False)).to(self.device)
+            x_va_g = torch.from_numpy(x_val.astype(np.float32, copy=False)).to(self.device)
+            n_tr_g = x_tr_g.size(0)
+            n_va_g = x_va_g.size(0)
+        else:
+            train_loader = self._make_loader(
+                x_tr.astype(np.float32),
+                y_tr.astype(np.int64),
+                sample_w_tr.astype(np.float32),
+                batch_size=cfg.batch_size,
+                shuffle=True,
+            )
 
         best_f1 = -1.0
         best_state = copy.deepcopy(expert.state_dict())
@@ -131,21 +143,35 @@ class AfcmMoeTrainer:
 
         for _epoch in range(cfg.expert_epochs):
             expert.train()
-            for xb, yb, wb in train_loader:
-                xb = xb.to(self.device, non_blocking=True)
-                yb = yb.to(self.device, non_blocking=True)
-                wb = wb.to(self.device, non_blocking=True)
+            if use_gpu_resident:
+                perm = torch.randperm(n_tr_g, device=self.device)
+                for start in range(0, n_tr_g, cfg.batch_size):
+                    idx_b = perm[start : start + cfg.batch_size]
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
+                        logits = expert(x_tr_g[idx_b])
+                        loss = criterion(logits, y_tr_g[idx_b], sample_weights=w_tr_g[idx_b])
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(expert.parameters(), max_norm=2.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+            else:
+                for xb, yb, wb in train_loader:
+                    xb = xb.to(self.device, non_blocking=True)
+                    yb = yb.to(self.device, non_blocking=True)
+                    wb = wb.to(self.device, non_blocking=True)
 
-                optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
-                    logits = expert(xb)
-                    loss = criterion(logits, yb, sample_weights=wb)
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
+                        logits = expert(xb)
+                        loss = criterion(logits, yb, sample_weights=wb)
 
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(expert.parameters(), max_norm=2.0)
-                scaler.step(optimizer)
-                scaler.update()
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(expert.parameters(), max_norm=2.0)
+                    scaler.step(optimizer)
+                    scaler.update()
 
             scheduler.step()
 
@@ -153,10 +179,17 @@ class AfcmMoeTrainer:
             expert.eval()
             val_preds: list[np.ndarray] = []
             with torch.no_grad():
-                for start in range(0, len(x_val), 2048):
-                    xv = torch.from_numpy(x_val[start : start + 2048]).to(self.device, dtype=torch.float32)
-                    with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
-                        val_preds.append(torch.argmax(expert(xv), dim=-1).cpu().numpy())
+                if use_gpu_resident:
+                    for start in range(0, n_va_g, 4096):
+                        with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
+                            val_preds.append(
+                                torch.argmax(expert(x_va_g[start : start + 4096]), dim=-1).cpu().numpy()
+                            )
+                else:
+                    for start in range(0, len(x_val), 2048):
+                        xv = torch.from_numpy(x_val[start : start + 2048]).to(self.device, dtype=torch.float32)
+                        with torch.amp.autocast(device_type=self.device.type, enabled=self.use_amp):
+                            val_preds.append(torch.argmax(expert(xv), dim=-1).cpu().numpy())
             y_val_pred = np.concatenate(val_preds)
             val_f1 = float(f1_score(y_val, y_val_pred, average="macro", zero_division=0))
 

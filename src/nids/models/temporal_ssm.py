@@ -141,8 +141,12 @@ class FeatureGroupSelectiveSsm(nn.Module):
 
         seq = torch.stack(tokens, dim=1) + self.pos_embed  # (B, L, d_model)
         h_fwd = self.ssm_fwd(seq)
-        h_bwd = torch.flip(self.ssm_bwd(torch.flip(seq, dims=[1])), dims=[1])
+        # 反向扫描：输入翻转后 [L-1 -> 0]，out_rev[:, -1] 聚合全部反向历史；再翻转对齐原位置则 h_bwd[:, 0] 为完整反向终态
+        h_bwd_rev = self.ssm_bwd(torch.flip(seq, dims=[1]))
+        h_bwd = torch.flip(h_bwd_rev, dims=[1])
 
-        # 融合最终聚合态与序列均值态，同时捕捉全局协议链与局部突发
-        pooled = torch.cat([h_fwd.mean(dim=1), h_bwd[:, 0, :]], dim=-1)
+        # 融合前向/反向全序列均值与完整终端隐藏态，避免局部位置偏差并保证双向全视野覆盖
+        fwd_summary = 0.5 * (h_fwd.mean(dim=1) + h_fwd[:, -1, :])
+        bwd_summary = 0.5 * (h_bwd.mean(dim=1) + h_bwd_rev[:, -1, :])
+        pooled = torch.cat([fwd_summary, bwd_summary], dim=-1)
         return self.pool_norm(pooled)

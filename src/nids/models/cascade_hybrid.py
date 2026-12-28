@@ -55,6 +55,8 @@ class CalibratedMetaFusion:
     ood_dist_std: float = 0.5
     ood_ent_mean: float = 0.3
     ood_ent_std: float = 0.2
+    ood_exc_mean: float = 0.0
+    ood_exc_std: float = 0.1
     ood_threshold: float = 2.5
 
     def fit(
@@ -65,6 +67,7 @@ class CalibratedMetaFusion:
         y_val: np.ndarray,
         min_benign_dist: np.ndarray | None = None,
         fuzzy_entropy: np.ndarray | None = None,
+        input_exceedance: np.ndarray | None = None,
         ood_percentile: float = 99.0,
     ) -> CalibratedMetaFusion:
         """在独立验证集上最小化负对数似然 (NLL)，同步标定分支权重、温度系数与 OOD 基线。"""
@@ -118,7 +121,7 @@ class CalibratedMetaFusion:
             self.w_deep_dfc /= s
         self.temperature = temp
 
-        # 在验证集正常流上标定 Deep-DFC OOD 联合异常分数基线
+        # 在验证集正常流上标定 Deep-DFC 几何 + 输入越界联合 OOD 基线
         if min_benign_dist is not None and fuzzy_entropy is not None:
             benign_mask = y_idx == 0
             d_ref = min_benign_dist[benign_mask] if np.any(benign_mask) else min_benign_dist
@@ -127,7 +130,15 @@ class CalibratedMetaFusion:
             self.ood_dist_std = max(float(np.std(d_ref)), 1e-4)
             self.ood_ent_mean = float(np.mean(e_ref))
             self.ood_ent_std = max(float(np.std(e_ref)), 1e-4)
-            scores_ref = self.compute_ood_score(d_ref, e_ref)
+            if input_exceedance is not None:
+                exc_ref = input_exceedance[benign_mask] if np.any(benign_mask) else input_exceedance
+                self.ood_exc_mean = float(np.mean(exc_ref))
+                self.ood_exc_std = max(float(np.std(exc_ref)), 0.05)
+                scores_ref = self.compute_ood_score(d_ref, e_ref, exc_ref)
+            else:
+                self.ood_exc_mean = 0.0
+                self.ood_exc_std = 0.1
+                scores_ref = self.compute_ood_score(d_ref, e_ref)
             self.ood_threshold = float(np.percentile(scores_ref, ood_percentile))
 
         return self
@@ -159,10 +170,16 @@ class CalibratedMetaFusion:
         self,
         min_benign_dist: np.ndarray,
         fuzzy_entropy: np.ndarray,
+        input_exceedance: np.ndarray | None = None,
     ) -> np.ndarray:
-        """计算基于正常原型距离 + 模糊隶属熵的联合零日几何异常分。"""
+        """计算基于各向异性正常原型距离 + 输入空间稳健越界 + 模糊隶属熵的三元正交零日异常分。"""
         z_d = np.maximum((min_benign_dist - self.ood_dist_mean) / max(self.ood_dist_std, 1e-4), 0.0)
         z_e = np.maximum((fuzzy_entropy - self.ood_ent_mean) / max(self.ood_ent_std, 1e-4), 0.0)
+        if input_exceedance is not None:
+            z_x = np.maximum(
+                (input_exceedance - self.ood_exc_mean) / max(self.ood_exc_std, 0.05), 0.0
+            )
+            return (0.45 * z_d + 0.20 * z_e + 0.35 * z_x).astype(np.float32)
         return (0.65 * z_d + 0.35 * z_e).astype(np.float32)
 
     def to_dict(self) -> dict[str, float]:
@@ -176,6 +193,8 @@ class CalibratedMetaFusion:
             "ood_dist_std": self.ood_dist_std,
             "ood_ent_mean": self.ood_ent_mean,
             "ood_ent_std": self.ood_ent_std,
+            "ood_exc_mean": self.ood_exc_mean,
+            "ood_exc_std": self.ood_exc_std,
             "ood_threshold": self.ood_threshold,
         }
 
@@ -363,22 +382,19 @@ class DeepDfcHybridCascade:
 
             # 可选：带防投毒四重护栏的在线无标注 EMA 正常原型自适应
             if enable_ema_adaptation and self.neural_branch is not None:
-                # 仅当 Stage-0 与融合精判均高度确信 Benign 时才进入 EMA 护栏评估，
-                # 模糊熵门限根据验证集正常熵均值与标准差自适应标定
+                # 结合 Stage-0 与融合精判置信度，门限由 Deep-DFC 在独立验证集上自动标定
                 joint_benign_prob = np.minimum(1.0 - s0_attack_prob[idx_deep], p_fused[:, 0])
-                adaptive_max_ent = min(
-                    0.98,
-                    self.meta_fusion.ood_ent_mean + 1.5 * self.meta_fusion.ood_ent_std,
-                )
                 ema_report = self.neural_branch.dfc.update_benign_prototypes_ema(
                     z_batch=torch.from_numpy(z_sub),
                     benign_probs=torch.from_numpy(joint_benign_prob),
                     fuzzy_entropy=torch.from_numpy(e_sub),
-                    max_fuzzy_entropy=adaptive_max_ent,
                 )
 
         preds = np.argmax(final_probs, axis=1).astype(np.int64)
-        ood_score = self.meta_fusion.compute_ood_score(min_benign_dist, fuzzy_entropy)
+        input_exc = self.preprocessor.compute_input_exceedance(arr)
+        ood_score = self.meta_fusion.compute_ood_score(
+            min_benign_dist, fuzzy_entropy, input_exceedance=input_exc
+        )
         is_ood = ood_score > self.meta_fusion.ood_threshold
         proto_sigma = np.maximum(
             (min_benign_dist - self.meta_fusion.ood_dist_mean)

@@ -2,16 +2,16 @@
   "model_name": "NIDS v2.0 Deep-DFC Hybrid Cascade (Full)",
   "dataset_name": "unsw_nb15_canonical",
   "num_samples": 82332,
-  "accuracy": 0.758891,
-  "macro_f1": 0.52637,
-  "weighted_f1": 0.784024,
-  "binary_detection_rate": 0.981161,
-  "binary_false_positive_rate": 0.263703,
-  "binary_f1": 0.893429,
-  "binary_roc_auc": 0.982366,
-  "binary_pr_auc": 0.987126,
-  "inference_latency_ms_per_1k": 183.5832,
-  "throughput_flows_per_sec": 5447.12,
+  "accuracy": 0.749381,
+  "macro_f1": 0.521639,
+  "weighted_f1": 0.776528,
+  "binary_detection_rate": 0.984845,
+  "binary_false_positive_rate": 0.287135,
+  "binary_f1": 0.887566,
+  "binary_roc_auc": 0.982576,
+  "binary_pr_auc": 0.987288,
+  "inference_latency_ms_per_1k": 283.1705,
+  "throughput_flows_per_sec": 3531.44,
   "active_classes": [
     "Benign",
     "DoS_DDoS",
@@ -24,132 +24,132 @@
   ],
   "per_class": {
     "Benign": {
-      "precision": 0.9696,
-      "recall": 0.7363,
-      "f1": 0.837,
+      "precision": 0.9746,
+      "recall": 0.7129,
+      "f1": 0.8234,
       "support": 37000
     },
     "DoS_DDoS": {
-      "precision": 0.3267,
-      "recall": 0.2803,
-      "f1": 0.3017,
+      "precision": 0.3253,
+      "recall": 0.2893,
+      "f1": 0.3062,
       "support": 4089
     },
     "Reconnaissance": {
-      "precision": 0.9285,
-      "recall": 0.8101,
-      "f1": 0.8653,
+      "precision": 0.9195,
+      "recall": 0.8166,
+      "f1": 0.865,
       "support": 3496
     },
     "Exploits": {
-      "precision": 0.6496,
-      "recall": 0.7825,
-      "f1": 0.7099,
+      "precision": 0.6382,
+      "recall": 0.7795,
+      "f1": 0.7018,
       "support": 11510
     },
     "Fuzzers": {
-      "precision": 0.3103,
-      "recall": 0.6269,
-      "f1": 0.4151,
+      "precision": 0.3026,
+      "recall": 0.6501,
+      "f1": 0.413,
       "support": 6062
     },
     "Malware_Bot": {
-      "precision": 0.0574,
-      "recall": 0.2105,
-      "f1": 0.0903,
+      "precision": 0.0479,
+      "recall": 0.1579,
+      "f1": 0.0735,
       "support": 627
     },
     "Generic": {
-      "precision": 0.9984,
-      "recall": 0.9705,
-      "f1": 0.9843,
+      "precision": 0.9993,
+      "recall": 0.9679,
+      "f1": 0.9834,
       "support": 18871
     },
     "Analysis_Other": {
-      "precision": 0.0065,
+      "precision": 0.0055,
       "recall": 0.0089,
-      "f1": 0.0075,
+      "f1": 0.0068,
       "support": 677
     }
   },
   "confusion_matrix": [
     [
-      27243,
-      35,
-      9,
-      876,
-      8037,
-      1,
-      6,
-      793
-    ],
-    [
-      25,
-      1146,
-      25,
-      1916,
-      76,
-      858,
-      4,
-      39
-    ],
-    [
-      20,
-      75,
-      2832,
-      448,
-      14,
-      101,
-      1,
-      5
-    ],
-    [
-      141,
-      1041,
-      177,
-      9007,
-      231,
-      844,
-      13,
-      56
-    ],
-    [
-      651,
-      597,
-      7,
-      743,
-      3800,
-      243,
-      5,
-      16
-    ],
-    [
-      1,
-      272,
-      0,
-      207,
-      8,
-      132,
-      1,
-      6
-    ],
-    [
-      14,
+      26376,
       44,
-      0,
-      410,
+      10,
+      996,
+      8652,
+      1,
+      1,
+      920
+    ],
+    [
+      22,
+      1183,
+      25,
+      1904,
+      80,
+      810,
+      1,
+      64
+    ],
+    [
+      18,
       82,
-      6,
-      18315,
-      0
+      2855,
+      416,
+      15,
+      102,
+      1,
+      7
+    ],
+    [
+      111,
+      1111,
+      205,
+      8972,
+      239,
+      786,
+      8,
+      78
+    ],
+    [
+      507,
+      604,
+      10,
+      799,
+      3941,
+      181,
+      1,
+      19
     ],
     [
       2,
-      298,
+      277,
       0,
-      258,
+      235,
+      8,
+      99,
       0,
-      113,
+      6
+    ],
+    [
+      16,
+      31,
+      0,
+      466,
+      87,
+      5,
+      18266,
+      0
+    ],
+    [
+      11,
+      305,
+      0,
+      271,
+      0,
+      84,
       0,
       6
     ]

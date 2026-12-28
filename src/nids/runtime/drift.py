@@ -1,11 +1,10 @@
-"""在线概念漂移监测器：特征分布 PSI + ADWIN 风格拒识率/原型偏离突变检测。
+"""在线概念漂移监测器：特征分布 PSI + 自适应滑动窗口 ADWIN (Bifet & Gavaldà, SDM 2007)。
 
 实战价值：
-  真实企业网与云原生环境中，新业务上线、浏览器版本升级或攻击手法演变会导致流量分布持续漂移。
-  本模块零依赖实时追踪：
-    1. 关键连续特征的 Population Stability Index (PSI)：< 0.10 稳定 / 0.10~0.25 轻度漂移 / > 0.25 严重漂移；
-    2. ADWIN 风格双子窗 Hoeffding 突变检验：实时监控 Conformal 拒识率与 Deep-DFC 原型偏离 σ 的突升；
-    3. 为 SOC 看板与在线防投毒 EMA 自适应引擎提供可观测的漂移健康状态。
+  1. 关键连续特征的 Population Stability Index (PSI)：< 0.10 稳定 / 0.10~0.25 轻度漂移 / >= 0.25 严重漂移；
+  2. 真实 ADWIN (Adaptive Windowing) 检测器：对保形拒识流与原型偏离流动态扫描多尺度切分点 W = W0 · W1，
+     依据精确调和窗长 Hoeffding/Bernstein 界检验 |mu(W0) - mu(W1)| >= eps_cut，一旦触发即自动丢弃
+     过期子窗 W0 并发出概念漂移预警，而非简单固定半窗比较。
 """
 
 from __future__ import annotations
@@ -19,8 +18,91 @@ from typing import Any
 import numpy as np
 
 
+class AdwinDetector:
+    """基于 Bifet & Gavaldà (SDM 2007) 的真实自适应多切分点 ADWIN 概念漂移检测器。"""
+
+    def __init__(
+        self,
+        delta: float = 0.01,
+        max_window: int = 512,
+        min_subwindow: int = 24,
+        step: int = 8,
+    ) -> None:
+        self.delta = float(delta)
+        self.max_window = int(max_window)
+        self.min_subwindow = int(min_subwindow)
+        self.step = max(1, int(step))
+        self._window: deque[float] = deque(maxlen=self.max_window)
+        self.drift_detected: bool = False
+        self.total_drifts: int = 0
+        self.last_cut_gap: float = 0.0
+
+    def reset(self) -> None:
+        self._window.clear()
+        self.drift_detected = False
+        self.total_drifts = 0
+        self.last_cut_gap = 0.0
+
+    @property
+    def width(self) -> int:
+        return len(self._window)
+
+    @property
+    def mean(self) -> float:
+        if not self._window:
+            return 0.0
+        return float(np.mean(self._window))
+
+    def update(self, values: np.ndarray | list[float]) -> bool:
+        """写入新观测序列并执行多尺度切分检验；若检测到显著分布变化则自动收缩旧子窗。"""
+        self.drift_detected = False
+        arr = np.asarray(values, dtype=np.float64).reshape(-1)
+        for v in arr:
+            self._window.append(float(v))
+
+        n = len(self._window)
+        if n < self.min_subwindow * 2:
+            return False
+
+        buf = np.asarray(self._window, dtype=np.float64)
+        # 使用前缀和在 O(|W|) 内完成所有候选切分点均值与方差评估
+        csum = np.concatenate([[0.0], np.cumsum(buf)])
+        csum2 = np.concatenate([[0.0], np.cumsum(buf * buf)])
+        total_sum = float(csum[-1])
+        total_var = max(float(csum2[-1] / n - (total_sum / n) ** 2), 1e-6)
+        delta_prime = self.delta / math.log(max(n, 2) + 1.0)
+
+        best_cut = -1
+        best_gap = 0.0
+        for split in range(self.min_subwindow, n - self.min_subwindow + 1, self.step):
+            n0 = float(split)
+            n1 = float(n - split)
+            mu0 = float(csum[split]) / n0
+            mu1 = (total_sum - float(csum[split])) / n1
+            # 调和平均有效样本量 m = 1 / (1/n0 + 1/n1) 与 Bernstein/Hoeffding 自适应界
+            m = 1.0 / (1.0 / n0 + 1.0 / n1)
+            log_term = math.log(2.0 / max(delta_prime, 1e-12))
+            eps_cut = math.sqrt((2.0 / m) * total_var * log_term) + (2.0 / (3.0 * m)) * log_term
+            gap = abs(mu1 - mu0)
+            if gap >= eps_cut and gap > best_gap:
+                best_gap = gap
+                best_cut = split
+
+        if best_cut > 0:
+            # ADWIN 核心操作：丢弃过期历史子窗 W0，保留最新分布子窗 W1
+            for _ in range(best_cut):
+                self._window.popleft()
+            self.drift_detected = True
+            self.total_drifts += 1
+            self.last_cut_gap = best_gap
+            return True
+
+        self.last_cut_gap = 0.0
+        return False
+
+
 class OnlineDriftMonitor:
-    """面向实时流检测的 PSI 分布漂移 + ADWIN 双窗拒识率突变监测器。"""
+    """面向实时流检测的 PSI 分布漂移 + 真实自适应窗口 ADWIN 拒识突变监测器。"""
 
     def __init__(
         self,
@@ -40,7 +122,7 @@ class OnlineDriftMonitor:
         self.baseline_proto_sigma: float = 0.8
 
         self._feat_window: deque[np.ndarray] = deque(maxlen=self.window_size)
-        self._abstain_window: deque[float] = deque(maxlen=self.window_size)
+        self._abstain_adwin = AdwinDetector(delta=0.01, max_window=self.window_size, min_subwindow=24)
         self._sigma_window: deque[float] = deque(maxlen=self.window_size)
         self.total_observed: int = 0
 
@@ -84,7 +166,7 @@ class OnlineDriftMonitor:
 
     def reset_runtime_window(self) -> None:
         self._feat_window.clear()
-        self._abstain_window.clear()
+        self._abstain_adwin.reset()
         self._sigma_window.clear()
         self.total_observed = 0
 
@@ -99,26 +181,27 @@ class OnlineDriftMonitor:
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
         n = arr.shape[0]
+        abs_vals = np.asarray(abstain_flags, dtype=np.float64).reshape(-1)
         for i in range(n):
             self._feat_window.append(arr[i])
-            self._abstain_window.append(1.0 if bool(abstain_flags[i]) else 0.0)
             self._sigma_window.append(float(proto_sigmas[i]))
+        self._abstain_adwin.update(abs_vals)
         self.total_observed += n
 
     def status(self) -> dict[str, Any]:
-        """计算当前实时窗口的 PSI 特征漂移与 ADWIN 拒识突变健康报告。"""
+        """计算当前实时窗口的 PSI 特征漂移与真实 ADWIN 自适应窗口突变报告。"""
         cur_n = len(self._feat_window)
         if cur_n < 20 or not self.bin_edges:
             return {
                 "status": "warming_up",
                 "observed_flows": self.total_observed,
                 "window_size": cur_n,
+                "adwin_window_width": self._abstain_adwin.width,
+                "adwin_total_drifts": self._abstain_adwin.total_drifts,
                 "mean_psi": 0.0,
                 "max_psi": 0.0,
                 "adwin_abstain_drift": False,
-                "recent_abstain_rate": round(
-                    float(np.mean(self._abstain_window)) if self._abstain_window else 0.0, 4
-                ),
+                "recent_abstain_rate": round(self._abstain_adwin.mean, 4),
                 "recent_mean_sigma": round(
                     float(np.mean(self._sigma_window)) if self._sigma_window else 0.0, 3
                 ),
@@ -132,8 +215,9 @@ class OnlineDriftMonitor:
                 continue
             ref_p = np.asarray(self.ref_hist[idx], dtype=np.float64)
             counts, _ = np.histogram(mat[:, idx], bins=np.asarray(edges, dtype=np.float64))
-            cur_p = np.clip(counts / max(float(counts.sum()), 1.0), 1e-4, 1.0)
-            cur_p = cur_p / float(cur_p.sum())
+            # Jeffreys/Laplace 平滑 (+0.5) 防止有限滑动窗偶然空箱导致 log(p/q) 虚高误报
+            k_bins = float(len(ref_p))
+            cur_p = (counts.astype(np.float64) + 0.5) / (float(counts.sum()) + 0.5 * k_bins)
             psi = float(np.sum((cur_p - ref_p) * np.log(cur_p / ref_p)))
             fname = self.feature_names[idx] if idx < len(self.feature_names) else f"f_{idx}"
             psi_list.append((fname, psi))
@@ -143,14 +227,10 @@ class OnlineDriftMonitor:
         mean_psi = float(np.mean(psi_vals)) if psi_vals else 0.0
         max_psi = float(psi_vals[0]) if psi_vals else 0.0
 
-        # ADWIN 风格双子窗 Hoeffding 检验：比较前后半窗拒识率是否发生显著突跃
-        abs_arr = np.asarray(list(self._abstain_window), dtype=np.float64)
-        half = len(abs_arr) // 2
-        older_rate = float(np.mean(abs_arr[:half])) if half > 0 else self.baseline_abstain_rate
-        recent_rate = float(np.mean(abs_arr[half:])) if half > 0 else 0.0
-        eps_hoeffding = math.sqrt(math.log(2.0 / 0.01) / max(2.0 * half, 1.0))
+        recent_rate = self._abstain_adwin.mean
         adwin_drift = bool(
-            (recent_rate - older_rate) > max(eps_hoeffding, 0.05)
+            self._abstain_adwin.drift_detected
+            or self._abstain_adwin.total_drifts > 0
             or recent_rate > max(self.baseline_abstain_rate * 3.0, 0.15)
         )
 
@@ -165,6 +245,8 @@ class OnlineDriftMonitor:
             "status": level,
             "observed_flows": self.total_observed,
             "window_size": cur_n,
+            "adwin_window_width": self._abstain_adwin.width,
+            "adwin_total_drifts": self._abstain_adwin.total_drifts,
             "mean_psi": round(mean_psi, 4),
             "max_psi": round(max_psi, 4),
             "adwin_abstain_drift": adwin_drift,

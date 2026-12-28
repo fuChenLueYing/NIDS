@@ -31,6 +31,15 @@ _SYN_ERR_STATES = frozenset({"S0", "S1", "S2", "S3", "SH"})
 _REJ_ERR_STATES = frozenset({"REJ", "RSTO", "RSTR", "RSTOS0", "RSTRH"})
 
 
+def _sanitize_meta_str(val: object, default: str = "", max_len: int = 128) -> str:
+    """净化来自外部不可信 Zeek JSON 的字符串元数据（剔除控制字符/换行并限长，防御日志注入）。"""
+    if val is None:
+        return default
+    raw = str(val).replace("\r", "").replace("\n", "").replace("\t", " ").strip()
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32)
+    return cleaned[:max_len] if cleaned else default
+
+
 def _optional_nonneg(rec: dict[str, Any], *keys: str) -> float:
     """读取可选非负遥测字段；缺失、为 None 或 < 0 时返回标准 NaN（零碰撞语义）。"""
     for k in keys:
@@ -143,17 +152,21 @@ class ZeekStreamExtractor:
     def extract_record(self, rec: dict[str, Any]) -> tuple[np.ndarray, FlowMetadata]:
         """解析单条 Zeek JSON 字典并返回 (76 维零碰撞特征向量, 流元数据)。"""
         ts = float(rec.get("ts", 0.0) or 0.0)
-        uid = str(rec.get("uid", ""))
-        orig_h = str(rec.get("orig_h", rec.get("id.orig_h", "0.0.0.0")))
+        uid = _sanitize_meta_str(rec.get("uid", ""), default="", max_len=64)
+        orig_h = _sanitize_meta_str(
+            rec.get("orig_h", rec.get("id.orig_h", "0.0.0.0")), default="0.0.0.0", max_len=64
+        )
         orig_p = int(rec.get("orig_p", rec.get("id.orig_p", 0)) or 0)
-        resp_h = str(rec.get("resp_h", rec.get("id.resp_h", "0.0.0.0")))
+        resp_h = _sanitize_meta_str(
+            rec.get("resp_h", rec.get("id.resp_h", "0.0.0.0")), default="0.0.0.0", max_len=64
+        )
         resp_p = int(rec.get("resp_p", rec.get("id.resp_p", 0)) or 0)
-        proto = str(rec.get("proto", "tcp") or "tcp")
-        service = str(rec.get("service", "unknown") or "unknown")
-        conn_state = str(rec.get("conn_state", "OTH") or "OTH")
-        history = str(rec.get("history", "") or "")
-        ja4 = str(rec.get("ja4", "") or "")
-        ja4s = str(rec.get("ja4s", "") or "")
+        proto = _sanitize_meta_str(rec.get("proto", "tcp"), default="tcp", max_len=16)
+        service = _sanitize_meta_str(rec.get("service", "unknown"), default="unknown", max_len=32)
+        conn_state = _sanitize_meta_str(rec.get("conn_state", "OTH"), default="OTH", max_len=16)
+        history = _sanitize_meta_str(rec.get("history", ""), default="", max_len=64)
+        ja4 = _sanitize_meta_str(rec.get("ja4", ""), default="", max_len=64)
+        ja4s = _sanitize_meta_str(rec.get("ja4s", ""), default="", max_len=64)
 
         self._evict_expired(ts)
         self._evict_expired_long(ts)

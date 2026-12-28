@@ -22,6 +22,7 @@ from nids.datasets import (
     load_processed_bundle_npz,
     write_sample_zeek_jsonl,
 )
+from nids.evaluation import run_full_benchmark_suite
 from nids.runtime.api import create_app
 from nids.runtime.detector import RealtimeNidsDetector
 from nids.runtime.stream import replay_zeek_jsonl
@@ -180,13 +181,51 @@ def replay(
 
 
 @app.command()
+def benchmark(
+    data_dir: str = typer.Option(..., help="包含三大原始数据集子目录的根目录路径"),
+    config_path: str = typer.Option("configs/default.yaml", help="YAML 配置文件路径"),
+    output_json: str = typer.Option(
+        "artifacts/benchmark_results_v2.json", help="同源对比基准 JSON 输出路径"
+    ),
+    checkpoints_root: str = typer.Option("artifacts/checkpoints", help="模型检查点保存根目录"),
+    cache_dir: str | None = typer.Option(None, help="可选临时压缩 NPZ 缓存目录"),
+    skip_v1: bool = typer.Option(False, help="若设置则仅运行 v2.0 基准，跳过同源 v1.0 复跑"),
+) -> None:
+    """运行完全可复现的同源测试集 v1.0 vs v2.0 基准、Conformal 覆盖率审计与实战压测。"""
+    cfg = load_config(config_path)
+    run_full_benchmark_suite(
+        data_dir=data_dir,
+        cfg=cfg,
+        output_json=output_json,
+        checkpoints_root=checkpoints_root,
+        cache_dir=cache_dir,
+        run_v1_baseline=not skip_v1,
+    )
+    console.print(f"[bold green]完整基准与压测结果已写入: {output_json}[/bold green]")
+
+
+@app.command()
 def serve(
     model_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型检查点目录"),
-    host: str = typer.Option("127.0.0.1", help="监听地址"),
+    host: str = typer.Option("127.0.0.1", help="监听地址（公网/局域网暴露时强烈建议同时设置 --api-key）"),
     port: int = typer.Option(8088, help="监听端口"),
+    api_key: str | None = typer.Option(
+        None, envvar="NIDS_API_KEY", help="可选 API 访问密钥（启用后强制校验 X-API-Key）"
+    ),
+    allowed_origins: str = typer.Option(
+        "",
+        envvar="NIDS_ALLOWED_ORIGINS",
+        help="逗号分隔的 WebSocket Origin 白名单（默认允许同源与本地回环）",
+    ),
 ) -> None:
     """启动 FastAPI 实时入侵检测 API 与 Web SOC v2.0 监控看板。"""
-    api_app = create_app(model_dir=model_dir)
+    if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
+        console.print(
+            "[bold yellow][SECURITY WARNING] 服务正监听非本地地址且未配置 --api-key / NIDS_API_KEY，"
+            "生产暴露前请务必启用访问认证！[/bold yellow]"
+        )
+    origins = [o.strip() for o in allowed_origins.split(",") if o.strip()]
+    api_app = create_app(model_dir=model_dir, api_key=api_key, allowed_origins=origins)
     console.print(f"[bold green]NIDS v2.0 SOC 看板已启动: http://{host}:{port}[/bold green]")
     uvicorn.run(api_app, host=host, port=port, log_level="info")
 

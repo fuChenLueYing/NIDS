@@ -1,13 +1,16 @@
-"""FastAPI + WebSocket 实时入侵监测 API 与 SOC v2.0 实战看板服务。"""
+"""FastAPI + WebSocket 实时入侵监测 API 与 SOC v2.0 实战看板服务（带 API Key 鉴权与 WebSocket Origin 校验）。"""
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 from collections import Counter, deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -15,6 +18,7 @@ from nids.datasets.synthetic import generate_zeek_records
 from nids.runtime.detector import DetectionResult, RealtimeNidsDetector
 
 _WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
+_DEFAULT_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
 
 
 class ZeekDetectRequest(BaseModel):
@@ -34,6 +38,26 @@ class EmaToggleRequest(BaseModel):
     """在线防投毒 EMA 正常原型自适应开关。"""
 
     enabled: bool
+
+
+def _is_origin_allowed(origin: str | None, host_header: str | None, allowed_origins: set[str]) -> bool:
+    """校验 WebSocket Origin 头，防御跨站 WebSocket 劫持 (CSWSH)。"""
+    # 非浏览器客户端（例如 CLI/单元测试无 Origin 头）放行；若带 Origin 头则严格校验
+    if not origin:
+        return True
+    if "*" in allowed_origins or origin in allowed_origins:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    origin_host = (parsed.hostname or "").lower()
+    if origin_host in _DEFAULT_LOCAL_HOSTS:
+        return True
+    if host_header:
+        req_host = host_header.split(":")[0].strip().lower()
+        if origin_host and origin_host == req_host:
+            return True
+    return False
 
 
 class TelemetryStore:
@@ -141,13 +165,32 @@ class TelemetryStore:
 def create_app(
     model_dir: str | Path = "artifacts/checkpoints/latest",
     alert_log_path: str | Path = "logs/alerts.ecs.jsonl",
+    api_key: str | None = None,
+    allowed_origins: list[str] | None = None,
 ) -> FastAPI:
-    """构建 NIDS v2.0 FastAPI 应用实例（自动兼容 v2.0 Deep-DFC 与 v1.0 AFCM-MoE 检查点）。"""
+    """构建 NIDS v2.0 FastAPI 应用实例（支持可选 API Key 认证与严格 WebSocket Origin 校验）。
+
+    安全说明：
+      - 当传入 `api_key` 或设置环境变量 `NIDS_API_KEY` 时，所有检测/控制写端点与 `/ws/alerts`
+        均强制验证 `X-API-Key` 请求头（WebSocket 支持 `X-API-Key` 或 `?token=`）；
+      - `/ws/alerts` 强制校验 `Origin` 白名单（默认仅放行同源与本地回环，可通过 `NIDS_ALLOWED_ORIGINS` 扩展）。
+    """
     app = FastAPI(
         title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek 7/8)",
-        version="2.0.0",
+        version="2.0.1",
         description="基于可微深度度量模糊原型 (Deep-DFC)、异构双范式级联与 Split Conformal 零日护栏的实时网络入侵检测系统",
     )
+
+    configured_key = api_key if api_key is not None else os.environ.get("NIDS_API_KEY")
+    env_origins = os.environ.get("NIDS_ALLOWED_ORIGINS", "")
+    origin_set: set[str] = {o.strip() for o in (allowed_origins or []) if o.strip()}
+    origin_set.update(o.strip() for o in env_origins.split(",") if o.strip())
+
+    def _require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
+        if not configured_key:
+            return
+        if not x_api_key or not hmac.compare_digest(x_api_key, configured_key):
+            raise HTTPException(status_code=401, detail="无效或缺失 X-API-Key 认证凭据")
 
     store = TelemetryStore(max_alerts=500, alert_log_path=alert_log_path)
     detector_box: dict[str, RealtimeNidsDetector | None] = {"instance": None}
@@ -167,20 +210,24 @@ def create_app(
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard() -> HTMLResponse:
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:",
+        }
         if _WEB_INDEX.exists():
-            return HTMLResponse(_WEB_INDEX.read_text(encoding="utf-8"))
-        return HTMLResponse("<h1>NIDS v2.0 API Ready</h1>")
+            return HTMLResponse(_WEB_INDEX.read_text(encoding="utf-8"), headers=headers)
+        return HTMLResponse("<h1>NIDS v2.0 API Ready</h1>", headers=headers)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
         det = detector_box["instance"]
         return {
             "status": "ok" if det is not None else "model_not_loaded",
-            "version": "2.0.0",
+            "version": "2.0.1",
+            "auth_required": bool(configured_key),
             "engine_version": det.engine_version if det else "none",
-            "architecture": (
-                det.meta.get("architecture", "AFCM-MoE") if det else "none"
-            ),
+            "architecture": det.meta.get("architecture", "AFCM-MoE") if det else "none",
             "backend": det.backend if det else "none",
             "model_dir": str(ckpt),
             "num_features": len(det.preprocessor.feature_names) if det else 0,
@@ -195,11 +242,11 @@ def create_app(
             "classes": det.class_names if det else [],
         }
 
-    @app.get("/api/metrics")
+    @app.get("/api/metrics", dependencies=[Depends(_require_api_key)])
     async def metrics() -> dict[str, Any]:
         return store.snapshot()
 
-    @app.get("/api/drift")
+    @app.get("/api/drift", dependencies=[Depends(_require_api_key)])
     async def drift() -> dict[str, Any]:
         det = _get_detector()
         return {
@@ -208,22 +255,22 @@ def create_app(
             "last_ema_report": det.last_ema_report,
         }
 
-    @app.post("/api/ema/toggle")
+    @app.post("/api/ema/toggle", dependencies=[Depends(_require_api_key)])
     async def toggle_ema(req: EmaToggleRequest) -> dict[str, Any]:
         det = _get_detector()
         return det.set_ema_adaptation(req.enabled)
 
-    @app.post("/api/ema/reset")
+    @app.post("/api/ema/reset", dependencies=[Depends(_require_api_key)])
     async def reset_ema() -> dict[str, Any]:
         det = _get_detector()
         return det.reset_ema_anchors()
 
-    @app.get("/api/alerts")
+    @app.get("/api/alerts", dependencies=[Depends(_require_api_key)])
     async def alerts(limit: int = 100) -> dict[str, Any]:
         cap = max(1, min(limit, 500))
         return {"alerts": list(store.recent_alerts)[:cap]}
 
-    @app.post("/api/reset")
+    @app.post("/api/reset", dependencies=[Depends(_require_api_key)])
     async def reset_metrics() -> dict[str, str]:
         store.reset()
         det = detector_box["instance"]
@@ -231,7 +278,7 @@ def create_app(
             det.drift_monitor.reset_runtime_window()
         return {"status": "reset"}
 
-    @app.post("/api/detect/zeek")
+    @app.post("/api/detect/zeek", dependencies=[Depends(_require_api_key)])
     async def detect_zeek(req: ZeekDetectRequest) -> dict[str, Any]:
         det = _get_detector()
         results = det.detect_zeek_batch(req.records)
@@ -242,7 +289,7 @@ def create_app(
             "results": ecs_events,
         }
 
-    @app.post("/api/replay/demo")
+    @app.post("/api/replay/demo", dependencies=[Depends(_require_api_key)])
     async def replay_demo(req: DemoReplayRequest) -> dict[str, Any]:
         det = _get_detector()
         records, _ = generate_zeek_records(num_records=req.num_records, seed=req.seed)
@@ -256,6 +303,20 @@ def create_app(
 
     @app.websocket("/ws/alerts")
     async def ws_alerts(websocket: WebSocket) -> None:
+        # 1. Origin 白名单校验（防御跨站 WebSocket 劫持）
+        origin = websocket.headers.get("origin")
+        host_hdr = websocket.headers.get("host")
+        if not _is_origin_allowed(origin, host_hdr, origin_set):
+            await websocket.close(code=1008, reason="Forbidden Origin")
+            return
+
+        # 2. 若启用了 API Key 认证，强制校验 X-API-Key 头或 token 查询参数
+        if configured_key:
+            token = websocket.headers.get("x-api-key") or websocket.query_params.get("token")
+            if not token or not hmac.compare_digest(token, configured_key):
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
+
         await websocket.accept()
         store.websockets.add(websocket)
         det = detector_box["instance"]

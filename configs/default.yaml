@@ -7,13 +7,13 @@
 
 project:
   name: "NIDS-Deep-DFC-Hybrid"
-  version: "2.0.0"
+  version: "2.0.1"
   engine: "deep_dfc_cascade" # deep_dfc_cascade (v2.0) | afcm_moe (v1.0)
   seed: 42
   device: "auto" # auto | cuda | cpu
 
 features:
-  # 统一 76 维零碰撞规范特征体系（原生 NaN + 缺失掩码）
+  # 统一 76 维零碰撞规范特征体系（严格因果滚动窗 + 原生 NaN / 缺失掩码）
   mode: "canonical" # canonical (76 features) | native
   log1p_skew_threshold: 2.0
   clip_quantile_low: 0.0005
@@ -21,7 +21,7 @@ features:
   scaler: "robust" # robust | quantile | standard
 
 v2:
-  # Stage-0 极速早退快筛闸门 (< 10 us，抵御 10G+ DDoS 反制洪泛)
+  # Stage-0 极速早退快筛闸门（批量均摊 < 2 us/流，适合高正常占比场景）
   stage0_n_estimators: 90
   stage0_num_leaves: 31
   stage0_target_recall: 0.996

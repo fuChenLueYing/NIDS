@@ -9,7 +9,6 @@ from nids.datasets.cicddos2019 import (
 )
 from nids.datasets.cicids2017 import CicIds2017Adapter
 from nids.datasets.cicids2018 import CicIds2018Adapter
-from nids.datasets.downloader import download_dataset
 from nids.datasets.synthetic import (
     build_synthetic_bundle,
     generate_zeek_records,
@@ -28,7 +27,6 @@ __all__ = [
     "load_processed_bundle_npz",
     "save_processed_bundle_npz",
     "stream_sample_cic_zip_to_canonical",
-    "download_dataset",
     "build_synthetic_bundle",
     "generate_zeek_records",
     "write_sample_zeek_jsonl",

@@ -25,7 +25,6 @@ out/
 *.exe
 *.dll
 *.lib
-!scripts/
 
 # Datasets, Models & Runtime Logs (large binaries / generated outputs)
 data/

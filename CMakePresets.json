@@ -7,15 +7,11 @@
   },
   "configurePresets": [
     {
-      "name": "vs-x64-release",
-      "displayName": "Visual Studio x64 Release (MSVC + OpenMP)",
-      "description": "Use Visual Studio 17/18 MSVC compiler for x64 Release build",
+      "name": "release",
+      "displayName": "Release (C++20 + OpenMP)",
+      "description": "Cross-platform Release build with CTest enabled",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/vs-x64-release",
-      "architecture": {
-        "value": "x64",
-        "strategy": "external"
-      },
+      "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "NIDS_BUILD_TESTS": "ON",
@@ -23,15 +19,11 @@
       }
     },
     {
-      "name": "vs-x64-debug",
-      "displayName": "Visual Studio x64 Debug",
-      "description": "Debug build with symbols and unit tests",
+      "name": "debug",
+      "displayName": "Debug (C++20 + Tests)",
+      "description": "Cross-platform Debug build with symbols and unit tests",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/vs-x64-debug",
-      "architecture": {
-        "value": "x64",
-        "strategy": "external"
-      },
+      "binaryDir": "${sourceDir}/build/debug",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "NIDS_BUILD_TESTS": "ON",
@@ -41,18 +33,18 @@
   ],
   "buildPresets": [
     {
-      "name": "vs-x64-release",
-      "configurePreset": "vs-x64-release"
+      "name": "release",
+      "configurePreset": "release"
     },
     {
-      "name": "vs-x64-debug",
-      "configurePreset": "vs-x64-debug"
+      "name": "debug",
+      "configurePreset": "debug"
     }
   ],
   "testPresets": [
     {
-      "name": "vs-x64-release",
-      "configurePreset": "vs-x64-release",
+      "name": "release",
+      "configurePreset": "release",
       "output": {
         "outputOnFailure": true
       }

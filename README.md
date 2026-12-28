@@ -1,7 +1,7 @@
 # NIDS v1.0 — 基于 Zeek、C++20 与 AFCM-MoE 的现代网络入侵检测系统
 
 [![Version](https://img.shields.io/badge/Release-v1.0.0-0ea5e9.svg)](https://github.com/fuChenLueYing/NIDS)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20Visual%20Studio%202026-00599C.svg)](CMakeLists.txt)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20CMake-00599C.svg)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-3.12%20%2F%20PyTorch%20CUDA-EE4C2C.svg)](pyproject.toml)
 [![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8%20JSON-0A9396.svg)](zeek/scripts/nids_features.zeek)
 [![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/onnx_export.py)
@@ -21,10 +21,10 @@
    - 构建覆盖基础流与传输层、流量体量与双向不对称、速率/IAT 时序突发、TCP 细粒度标志位、L7 应用层上下文、滑动窗口行为图谱 6 大特征家族的 **52 维规范特征体系**；
    - 原生支持 **UNSW-NB15**、**CIC-DDoS2019**、**CSE-CIC-IDS2018**（及可选 CIC-IDS2017）无缝映射至同一特征空间与 **10 大统一威胁分类法**，并支持从原始 `.zip` 归档零落盘流式提取，极大节省磁盘空间。
 
-3. **Visual Studio MSVC C++20 高速核心引擎** ([cpp/](cpp/))
+3. **跨平台 C++20 高速核心引擎** ([cpp/](cpp/))
    - **AFCM++ 核自适应模糊聚类引擎** ([afcm.cpp](cpp/src/afcm.cpp))：动态连续内存布局、K-Means++ 启发式初始化、鲁棒中位数核带宽 $\beta$、防相消 `-expm1` 高斯核计算、防溢出缩放与 OpenMP 并行加速，实测 52 维 8 簇推理吞吐达 **714.6 万流/秒**；
    - **O(1) 实时流特征聚合器** ([feature_aggregator.cpp](cpp/src/feature_aggregator.cpp))：使用滑动时间队列与哈希引用计数实时计算 52 维特征，吞吐达 **33,825 流/秒**，与 Python 端数值相对误差低至 $4.6 \times 10^{-8}$；
-   - 提供标准 [CMakeLists.txt](CMakeLists.txt)、[CMakePresets.json](CMakePresets.json) 与 [build_cpp.ps1](scripts/build_cpp.ps1)，原生支持 Visual Studio 2026 开发与 CTest 验证。
+   - 提供标准跨平台 [CMakeLists.txt](CMakeLists.txt) 与 [CMakePresets.json](CMakePresets.json)，支持 Windows MSVC 与 Linux GCC/Clang 编译及 CTest 自动化验证。
 
 4. **三阶段 AFCM-MoE 深度学习检测引擎与单图 ONNX 部署** ([models/](src/nids/models/))
    - **Stage I（AFCM++ 核模糊聚类层）**：计算样本在 8 个模糊子空间中的软隶属度向量 $\mathbf{u}(\mathbf{x})$ 与高斯核距离 $\mathbf{D}_K(\mathbf{x})$；
@@ -54,7 +54,7 @@
 
 ```text
 NIDS/
-├── CMakeLists.txt / CMakePresets.json   # Visual Studio 2026 CMake + MSVC C++20 构建配置
+├── CMakeLists.txt / CMakePresets.json   # 跨平台 CMake + C++20 / OpenMP 构建配置
 ├── pyproject.toml                       # PEP 621 Python 包、Ruff、Mypy、Pytest 配置
 ├── Dockerfile / docker-compose.yml      # Zeek 7 + NIDS 引擎一键容器编排
 ├── .github/workflows/ci.yml             # C++20 (Windows/Ubuntu) + Python 自动化 CI
@@ -63,8 +63,7 @@ NIDS/
 ├── zeek/                                # Zeek 6/7/8 遥测脚本套件 (zkg 规范)
 ├── src/nids/                            # Python 核心包（特征、多数据集适配、AFCM-MoE、ONNX、API/看板、CLI）
 ├── tests/                               # Pytest 自动化测试套件（含 C++/Python 与 PyTorch/ONNX 对齐测试）
-├── scripts/                             # Visual Studio 构建脚本、零落盘流式预处理与基准训练脚本
-├── artifacts/                           # v1.0 实测报告与模型检查点元数据
+├── artifacts/                           # v1.0 实测基准报告与检查点元数据
 └── docs/                                # 系统架构、实测基准报告与 Zeek 部署指南
 ```
 
@@ -72,35 +71,45 @@ NIDS/
 
 ## 快速开始
 
-### 1. 编译并测试 C++20 核心引擎（Visual Studio MSVC）
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build_cpp.ps1 -Config Release
-# 如需直接调用 Visual Studio IDE 打开工程：
-powershell -ExecutionPolicy Bypass -File scripts\build_cpp.ps1 -Config Release -OpenIDE
+### 1. 安装 Python 环境与核心包
+```bash
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows:     .venv\Scripts\activate
+pip install torch --index-url https://download.pytorch.org/whl/cu126  # 或 CPU 版
+pip install -e ".[dev]"
 ```
 
-### 2. 启动实时 SOC 监控看板与检测 API
-```powershell
-.\.venv\Scripts\nids.exe serve --model-dir artifacts\checkpoints\latest --host 127.0.0.1 --port 8088
-# 浏览器访问 http://127.0.0.1:8088
+### 2. 编译并测试 C++20 核心引擎（标准 CMake）
+```bash
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DNIDS_BUILD_TESTS=ON
+cmake --build build/release --parallel
+ctest --test-dir build/release --output-on-failure
 ```
 
-### 3. 回放 Zeek JSONL 流量日志并生成 ECS 告警
-```powershell
-.\.venv\Scripts\python.exe scripts\generate_sample_zeek.py
-.\.venv\Scripts\nids.exe replay --input-file logs\sample_zeek.jsonl --model-dir artifacts\checkpoints\latest --alert-log logs\alerts.ecs.jsonl
+### 3. 训练模型（支持合成快速验证 / 单库 / 三库联合）
+```bash
+# 使用仿真 Zeek 流量快速端到端验证训练与 ONNX 导出
+nids train --dataset synthetic --save-dir artifacts/checkpoints/demo
+
+# 使用本地数据集目录训练（支持 CSV / Parquet / 官方 Zip 流式读取）
+nids train --dataset unsw_nb15 --data-dir /path/to/unsw_nb15 --save-dir artifacts/checkpoints/unsw_nb15
+nids train --dataset combined --data-dir /path/to/datasets_root --save-dir artifacts/checkpoints/latest
 ```
 
-### 4. 从本地原始归档流式构建数据集并复现训练
-```powershell
-.\.venv\Scripts\python.exe scripts\prepare_local_datasets.py --source-dir "<本地数据集目录>"
-.\.venv\Scripts\python.exe scripts\train_benchmark.py
+### 4. 回放 Zeek JSONL 流量日志与启动 SOC 实时看板
+```bash
+# 回放 Zeek JSONL（--generate-demo 可在文件不存在时自动生成仿真多攻击日志）
+nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/latest --generate-demo
+
+# 启动 FastAPI 实时检测接口与 Web SOC 看板 (http://127.0.0.1:8088)
+nids serve --model-dir artifacts/checkpoints/latest --host 127.0.0.1 --port 8088
 ```
 
-### 5. 运行全套测试与代码规范检查
-```powershell
-.\.venv\Scripts\pytest.exe
-.\.venv\Scripts\ruff.exe check src tests scripts
+### 5. 运行全套自动化测试与代码规范检查
+```bash
+pytest
+ruff check src tests
 ```
 
 ---

@@ -35,7 +35,7 @@ export PATH="/opt/zeek/bin:$PATH"
 zeek -C -r capture.pcap ./zeek/scripts/local-nids.zeek
 
 # 2. (可选) 使用 C++20 核心引擎高速聚合为 52 维特征矩阵
-./build/vs-x64-release/nids-core.exe aggregate-zeek \
+./build/release/nids-core aggregate-zeek \
   --input nids_features.log \
   --output features_52d.csv
 
@@ -53,21 +53,18 @@ sudo zeek -C -i eth0 /path/to/NIDS/zeek/scripts/local-nids.zeek
 ```
 
 在检测引擎侧启动 API 与监控看板：
-```powershell
-.\.venv\Scripts\nids.exe serve --model-dir artifacts\checkpoints\latest --host 127.0.0.1 --port 8088
+```bash
+nids serve --model-dir artifacts/checkpoints/latest --host 127.0.0.1 --port 8088
 ```
 
 ---
 
-## 3. Windows 原生环境快速回放与验证
+## 3. 离线仿真流量快速回放与验证
 
-```powershell
-# 生成 600 条多攻击仿真 Zeek JSONL 并验证 C++20/Python 52 维对齐
-.\.venv\Scripts\python.exe scripts\generate_sample_zeek.py
+```bash
+# 自动生成仿真多攻击 Zeek JSONL 并执行 ONNX 高速回放与 ECS 告警落盘
+nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/latest --generate-demo
 
-# 使用三库联合 ONNX 模型执行高速回放与 ECS 告警落盘
-.\.venv\Scripts\nids.exe replay --input-file logs\sample_zeek.jsonl --model-dir artifacts\checkpoints\latest
-
-# 启动 SOC 实时监控看板
-.\.venv\Scripts\nids.exe serve --model-dir artifacts\checkpoints\latest --port 8088
+# 启动 SOC 实时监控看板（页面右上角支持一键实时攻击流回放演示）
+nids serve --model-dir artifacts/checkpoints/latest --port 8088
 ```

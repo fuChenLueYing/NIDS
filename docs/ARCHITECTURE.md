@@ -13,7 +13,7 @@ flowchart LR
         ZEEK --> JSONL["结构化 JSONL 日志流\n(L3/L4 + TLS/DNS/HTTP + 窗口)"]
     end
 
-    subgraph CppCore["2. C++20 高性能核心 (Visual Studio MSVC + OpenMP)"]
+    subgraph CppCore["2. C++20 高性能核心 (CMake + OpenMP)"]
         JSONL --> AGG["O(1) 滑动窗特征聚合器\nStreamFeatureAggregator\n(52 维规范特征)"]
         AGG --> AFCMCPP["AFCM++ OpenMP 引擎\n(afcm.json 跨语言互通)"]
     end
@@ -104,7 +104,7 @@ $$u_{ij} = \frac{\left(d_{\min,i} / D_K(\mathbf{x}_i, \mathbf{v}_j)\right)^{\fra
 
 ## 4. 跨语言工程架构与生产部署链路
 
-- **C++20 核心引擎 (`nids-core`)**：提供 `afcm-fit`、`afcm-predict`、`aggregate-zeek` 与 `benchmark` 子命令，支持 Visual Studio MSVC OpenMP 与 Linux GCC/Clang 双平台构建；
+- **C++20 核心引擎 (`nids-core`)**：提供 `afcm-fit`、`afcm-predict`、`aggregate-zeek` 与 `benchmark` 子命令，基于标准 CMake 支持 Windows (MSVC) 与 Linux (GCC/Clang) 跨平台编译；
 - **单图 ONNX 导出**：将 `AfcmLayer + 8×SEResTabularExpert + FuzzyGatedMetaFusion` 导出为单个动态批大小计算图 `nids_afcm_moe.onnx`，由 ONNX Runtime 直接执行生产推理；
 - **实时服务与安全运营对接**：FastAPI + WebSocket 服务输出 Elastic Common Schema (ECS) 格式 JSONL 告警日志，可直接对接 ELK、Wazuh、Splunk 或内置 SOC 实时监控看板。
 

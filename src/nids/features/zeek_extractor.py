@@ -280,9 +280,14 @@ def find_cpp_core_binary(project_root: str | Path = ".") -> Path | None:
     """自动定位已编译的 C++20 `nids-core` 可执行文件。"""
     root = Path(project_root)
     candidates = [
+        root / "build" / "release" / "nids-core.exe",
+        root / "build" / "release" / "nids-core",
+        root / "build" / "debug" / "nids-core.exe",
+        root / "build" / "debug" / "nids-core",
         root / "build" / "vs-x64-release" / "nids-core.exe",
         root / "build" / "vs-x64-debug" / "nids-core.exe",
         root / "build" / "Release" / "nids-core.exe",
+        root / "build" / "nids-core.exe",
         root / "build" / "nids-core",
     ]
     for path in candidates:
@@ -299,7 +304,10 @@ def extract_zeek_via_cpp(
     """调用高性能 C++20 `nids-core aggregate-zeek` 聚合 Zeek JSONL 并返回 DataFrame。"""
     binary = Path(cpp_binary) if cpp_binary is not None else find_cpp_core_binary()
     if binary is None or not binary.exists():
-        raise FileNotFoundError("未找到已编译的 C++20 nids-core 可执行文件，请先运行 scripts/build_cpp.ps1")
+        raise FileNotFoundError(
+            "未找到已编译的 C++20 nids-core 可执行文件，请先使用 CMake 编译："
+            "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+        )
 
     subprocess.run(
         [

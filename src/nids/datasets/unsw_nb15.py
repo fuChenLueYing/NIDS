@@ -255,7 +255,7 @@ class UnswNb15Adapter(BaseDatasetAdapter):
         if not train_csv.exists() or not test_csv.exists():
             raise FileNotFoundError(
                 f"未找到 UNSW-NB15 数据集文件 ({train_csv}, {test_csv})。"
-                "请先运行 `nids download --dataset unsw_nb15`。"
+                "请将官方 CSV 放置于 data/raw/unsw_nb15 目录或通过 --data-dir 指定路径。"
             )
 
         train_df = pd.read_csv(train_csv, low_memory=False)

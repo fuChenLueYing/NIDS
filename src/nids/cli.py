@@ -19,14 +19,13 @@ from nids.datasets import (
     UnswNb15Adapter,
     build_synthetic_bundle,
     combine_canonical_bundles,
-    download_dataset,
     load_processed_bundle_npz,
     write_sample_zeek_jsonl,
 )
 from nids.runtime.api import create_app
 from nids.runtime.detector import RealtimeNidsDetector
 from nids.runtime.stream import replay_zeek_jsonl
-from nids.training import AfcmMoeTrainer, train_and_evaluate_legacy_baseline
+from nids.training import AfcmMoeTrainer
 
 app = typer.Typer(
     name="nids",
@@ -36,34 +35,39 @@ app = typer.Typer(
 console = Console()
 
 
-def _load_or_cache(name: str, mode: Literal["canonical", "native"], max_samples: int | None, seed: int):
-    cache = Path(f"data/processed/{name}_canonical.npz")
-    if mode == "canonical" and cache.exists():
-        return load_processed_bundle_npz(cache)
+def _load_or_cache(
+    name: str,
+    mode: Literal["canonical", "native"],
+    data_dir: str | None,
+    max_samples: int | None,
+    seed: int,
+):
+    if data_dir is None:
+        cache = Path(f"data/processed/{name}_canonical.npz")
+        if mode == "canonical" and cache.exists():
+            return load_processed_bundle_npz(cache)
+
     if name == "unsw_nb15":
-        return UnswNb15Adapter().load(mode=mode, max_samples_per_split=max_samples, seed=seed)
+        target = data_dir or "data/raw/unsw_nb15"
+        return UnswNb15Adapter().load(
+            data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
+        )
     if name == "cicddos2019":
-        return CicDdos2019Adapter().load(mode=mode, max_samples_per_split=max_samples, seed=seed)
+        target = data_dir or "data/raw/cicddos2019"
+        return CicDdos2019Adapter().load(
+            data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
+        )
     if name == "cicids2018":
-        return CicIds2018Adapter().load(mode=mode, max_samples_per_split=max_samples, seed=seed)
+        target = data_dir or "data/raw/cicids2018"
+        return CicIds2018Adapter().load(
+            data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
+        )
     if name == "cicids2017":
-        return CicIds2017Adapter().load(mode=mode, max_samples_per_split=max_samples, seed=seed)
+        target = data_dir or "data/raw/cicids2017"
+        return CicIds2017Adapter().load(
+            data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
+        )
     raise typer.BadParameter(f"不支持的数据集选项: {name}")
-
-
-@app.command()
-def download(
-    dataset: str = typer.Option(
-        "unsw_nb15",
-        help="要下载的数据集: unsw_nb15 | cicddos2019 | cicids2017 | all",
-    ),
-    max_files: int | None = typer.Option(None, help="限制多文件分片数"),
-) -> None:
-    """从公开镜像拉取数据集（如已使用本地数据集则无需运行）。"""
-    targets = ["unsw_nb15", "cicddos2019", "cicids2017"] if dataset == "all" else [dataset]
-    for name in targets:
-        out_dir = download_dataset(name, max_files=max_files)
-        console.print(f"[bold green]✓ {name} 就绪: {out_dir}[/bold green]")
 
 
 @app.command()
@@ -72,6 +76,10 @@ def train(
         "combined",
         help="训练数据集: unsw_nb15 | cicddos2019 | cicids2018 | cicids2017 | combined | synthetic",
     ),
+    data_dir: str | None = typer.Option(
+        None,
+        help="可选本地数据集目录或 .npz 缓存路径（未指定时默认读取 data/raw/<dataset>）",
+    ),
     mode: Literal["canonical", "native"] = typer.Option(
         "canonical",
         help="特征空间模式: canonical (统一 52 维 Zeek 特征) | native (单数据集原生特征)",
@@ -79,7 +87,6 @@ def train(
     config_path: str = typer.Option("configs/default.yaml", help="YAML 配置文件路径"),
     save_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型与 ONNX 保存目录"),
     max_samples: int | None = typer.Option(None, help="每个 split 的最大抽样数"),
-    compare_legacy: bool = typer.Option(False, help="同时运行旧版 AFCM-ANN 基线进行对比"),
 ) -> None:
     """执行三阶段 AFCM-MoE GPU 训练、测试评测与单图 ONNX 导出。"""
     cfg = load_config(config_path)
@@ -87,14 +94,33 @@ def train(
     if dataset == "synthetic":
         bundle = build_synthetic_bundle(num_records=max_samples or 4000, seed=cfg.project.seed)
     elif dataset == "combined":
+        root = Path(data_dir) if data_dir else None
         bundles = [
-            _load_or_cache("unsw_nb15", "canonical", max_samples, cfg.project.seed),
-            _load_or_cache("cicddos2019", "canonical", max_samples, cfg.project.seed),
-            _load_or_cache("cicids2018", "canonical", max_samples, cfg.project.seed),
+            _load_or_cache(
+                "unsw_nb15",
+                "canonical",
+                str(root / "unsw_nb15") if root else None,
+                max_samples,
+                cfg.project.seed,
+            ),
+            _load_or_cache(
+                "cicddos2019",
+                "canonical",
+                str(root / "cicddos2019") if root else None,
+                max_samples,
+                cfg.project.seed,
+            ),
+            _load_or_cache(
+                "cicids2018",
+                "canonical",
+                str(root / "cicids2018") if root else None,
+                max_samples,
+                cfg.project.seed,
+            ),
         ]
         bundle = combine_canonical_bundles(bundles, seed=cfg.project.seed)
     else:
-        bundle = _load_or_cache(dataset, mode, max_samples, cfg.project.seed)
+        bundle = _load_or_cache(dataset, mode, data_dir, max_samples, cfg.project.seed)
 
     trainer = AfcmMoeTrainer(cfg)
     artifacts = trainer.fit_and_evaluate(bundle, save_dir=save_dir, export_onnx=True)
@@ -112,15 +138,6 @@ def train(
     table.add_row("吞吐量 (Flows/s)", f"{r.throughput_flows_per_sec:,.0f} flows/s")
     table.add_row("训练总耗时", f"{artifacts.train_wall_sec:.2f} s")
     console.print(table)
-
-    if compare_legacy:
-        console.print("[yellow]正在运行旧版 AFCM-ANN (11维+4x14 MLP+SGD/MSE) 基线对比...[/yellow]")
-        leg = train_and_evaluate_legacy_baseline(bundle, device_pref=cfg.project.device, seed=cfg.project.seed)
-        console.print(
-            f"[magenta]旧版基线[/magenta]: Acc={leg.accuracy * 100:.2f}%, "
-            f"Macro-F1={leg.macro_f1 * 100:.2f}%, DR={leg.binary_detection_rate * 100:.2f}%, "
-            f"FPR={leg.binary_false_positive_rate * 100:.2f}%"
-        )
 
 
 @app.command()
@@ -145,12 +162,12 @@ def replay(
 def serve(
     model_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型检查点目录"),
     host: str = typer.Option("127.0.0.1", help="监听地址"),
-    port: int = typer.Option("8088", help="监听端口"),
+    port: int = typer.Option(8088, help="监听端口"),
 ) -> None:
     """启动 FastAPI 实时入侵检测 API 与 Web SOC 监控看板。"""
     api_app = create_app(model_dir=model_dir)
     console.print(f"[bold green]NIDS v1.0 SOC 看板已启动: http://{host}:{port}[/bold green]")
-    uvicorn.run(api_app, host=host, port=int(port), log_level="info")
+    uvicorn.run(api_app, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

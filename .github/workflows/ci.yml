@@ -1,4 +1,4 @@
-name: Modern NIDS v2.0 CI
+name: NIDS CI
 
 on:
   push:
@@ -8,10 +8,10 @@ on:
 
 jobs:
   cpp-core:
-    name: Build & Test C++20 76-Dim Core Engine
+    name: Build & Test C++20 Core
     strategy:
       matrix:
-        os: [ windows-latest, ubuntu-latest ]
+        os: [ windows-latest, ubuntu-latest, macos-latest ]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,10 +23,15 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
   python-engine:
-    name: Lint & Test Python Deep-DFC Hybrid Cascade Engine
+    name: Build C++ Core, Lint & Test Python Engine
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build C++20 Core for Cross-Language Parity Tests
+        run: |
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DNIDS_BUILD_TESTS=ON
+          cmake --build build/release --parallel
+          ctest --test-dir build/release --output-on-failure
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -40,3 +45,7 @@ jobs:
         run: ruff check src tests
       - name: Pytest Suite
         run: pytest
+      - name: Clean-Clone CLI Smoke Check
+        run: |
+          nids train --dataset synthetic --max-samples 300 --save-dir /tmp/nids_smoke_ckpt
+          nids replay --input-file /tmp/nids_smoke_zeek.jsonl --model-dir /tmp/nids_smoke_ckpt --alert-log /tmp/nids_smoke_alerts.jsonl --generate-demo

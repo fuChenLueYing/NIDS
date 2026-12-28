@@ -24,16 +24,25 @@ from nids.datasets import (
 )
 from nids.evaluation import run_full_benchmark_suite
 from nids.runtime.api import create_app
-from nids.runtime.detector import RealtimeNidsDetector
+from nids.runtime.detector import RealtimeNidsDetector, is_complete_checkpoint
 from nids.runtime.stream import replay_zeek_jsonl
 from nids.training import AfcmMoeTrainer, DeepDfcCascadeTrainer
 
 app = typer.Typer(
     name="nids",
-    help="NIDS v2.0 — Deep-DFC Hybrid Cascade + Zeek 7/8 + C++20 网络入侵检测系统",
+    help="NIDS v2.0 — Deep-DFC 级联网络入侵检测命令行工具",
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _resolve_dataset_subdir(root: Path, *candidates: str) -> str:
+    """在区分大小写的文件系统（Linux/macOS）上兼容常见数据集子目录命名。"""
+    for name in candidates:
+        p = root / name
+        if p.exists():
+            return str(p)
+    return str(root / candidates[0])
 
 
 def _load_or_cache(
@@ -105,21 +114,21 @@ def train(
             _load_or_cache(
                 "unsw_nb15",
                 "canonical",
-                str(root / "unsw_nb15") if root else None,
+                _resolve_dataset_subdir(root, "unsw_nb15", "UNSW_NB15") if root else None,
                 max_samples,
                 cfg.project.seed,
             ),
             _load_or_cache(
                 "cicddos2019",
                 "canonical",
-                str(root / "cicddos2019") if root else None,
+                _resolve_dataset_subdir(root, "cicddos2019", "CIC-DDoS2019") if root else None,
                 max_samples,
                 cfg.project.seed,
             ),
             _load_or_cache(
                 "cicids2018",
                 "canonical",
-                str(root / "cicids2018") if root else None,
+                _resolve_dataset_subdir(root, "cicids2018", "CIC-IDS-2018") if root else None,
                 max_samples,
                 cfg.project.seed,
             ),
@@ -165,11 +174,25 @@ def train(
 @app.command()
 def replay(
     input_file: str = typer.Option("logs/sample_zeek.jsonl", help="Zeek JSONL 日志路径"),
-    model_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型检查点目录"),
-    alert_log: str = typer.Option("logs/alerts.ecs.jsonl", help="ECS 告警输出文件"),
+    model_dir: str = typer.Option(
+        "artifacts/checkpoints/latest",
+        envvar="NIDS_MODEL_DIR",
+        help="模型检查点目录（需包含已训练权重文件）",
+    ),
+    alert_log: str = typer.Option(
+        "logs/alerts.ecs.jsonl",
+        envvar="NIDS_ALERT_LOG",
+        help="ECS 告警输出文件",
+    ),
     generate_demo: bool = typer.Option(False, help="若输入文件不存在则自动生成仿真 Zeek 日志"),
 ) -> None:
     """回放 Zeek JSONL 流量日志并生成含 TreeSHAP 与 MITRE ATT&CK 的 ECS 威胁告警。"""
+    if not is_complete_checkpoint(model_dir):
+        raise typer.BadParameter(
+            f"目录 '{model_dir}' 缺少模型权重文件（Git 仓库不打包二进制权重）。"
+            "请先运行 `nids train --dataset synthetic --save-dir artifacts/checkpoints/demo` "
+            "或使用真实数据集训练后再执行回放。"
+        )
     src = Path(input_file)
     if not src.exists() and generate_demo:
         write_sample_zeek_jsonl(src, num_records=500)
@@ -206,8 +229,22 @@ def benchmark(
 
 @app.command()
 def serve(
-    model_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型检查点目录"),
-    host: str = typer.Option("127.0.0.1", help="监听地址（公网/局域网暴露时强烈建议同时设置 --api-key）"),
+    model_dir: str = typer.Option(
+        "artifacts/checkpoints/latest",
+        envvar="NIDS_MODEL_DIR",
+        help="模型检查点目录（支持通过 NIDS_MODEL_DIR 环境变量指定）",
+    ),
+    alert_log: str = typer.Option(
+        "logs/alerts.ecs.jsonl",
+        envvar="NIDS_ALERT_LOG",
+        help="ECS 告警日志输出路径",
+    ),
+    zeek_log: str | None = typer.Option(
+        None,
+        envvar="NIDS_ZEEK_LOG",
+        help="可选：后台增量监听的 Zeek JSONL 日志路径（例如 logs/zeek/nids_features.log）",
+    ),
+    host: str = typer.Option("127.0.0.1", help="监听地址（暴露到非本机网络时请配置 --api-key）"),
     port: int = typer.Option(8088, help="监听端口"),
     api_key: str | None = typer.Option(
         None, envvar="NIDS_API_KEY", help="可选 API 访问密钥（启用后强制校验 X-API-Key）"
@@ -218,15 +255,26 @@ def serve(
         help="逗号分隔的 WebSocket Origin 白名单（默认允许同源与本地回环）",
     ),
 ) -> None:
-    """启动 FastAPI 实时入侵检测 API 与 Web SOC v2.0 监控看板。"""
+    """启动 FastAPI 入侵检测 API 与 Web 监控看板。"""
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
         console.print(
             "[bold yellow][SECURITY WARNING] 服务正监听非本地地址且未配置 --api-key / NIDS_API_KEY，"
-            "生产暴露前请务必启用访问认证！[/bold yellow]"
+            "请勿在未配置访问控制的情况下暴露到不可信网络。[/bold yellow]"
+        )
+    if not is_complete_checkpoint(model_dir):
+        console.print(
+            f"[bold yellow][NOTICE] 检查点目录 '{model_dir}' 缺少模型权重文件，"
+            "服务将以 model_not_loaded 状态启动。请先执行 `nids train` 生成权重。[/bold yellow]"
         )
     origins = [o.strip() for o in allowed_origins.split(",") if o.strip()]
-    api_app = create_app(model_dir=model_dir, api_key=api_key, allowed_origins=origins)
-    console.print(f"[bold green]NIDS v2.0 SOC 看板已启动: http://{host}:{port}[/bold green]")
+    api_app = create_app(
+        model_dir=model_dir,
+        alert_log_path=alert_log,
+        api_key=api_key,
+        allowed_origins=origins,
+        zeek_log_path=zeek_log,
+    )
+    console.print(f"[bold green]NIDS Web 服务已启动: http://{host}:{port}[/bold green]")
     uvicorn.run(api_app, host=host, port=port, log_level="info")
 
 

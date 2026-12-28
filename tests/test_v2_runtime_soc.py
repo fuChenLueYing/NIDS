@@ -204,3 +204,24 @@ def test_v2_realtime_detector_treeshap_security_xss_and_auth(tmp_path: Path) -> 
         init_msg = json.loads(ws.receive_text())
         assert init_msg["type"] == "init"
         assert "drift" in init_msg
+
+
+def test_clean_clone_metadata_only_checkpoint_fails_gracefully(tmp_path: Path) -> None:
+    """验证干净克隆场景：检查点仅有 model_meta.json 而无二进制权重时，API 正常启动并返回 503 而非崩溃。"""
+    meta_only = tmp_path / "meta_only_ckpt"
+    meta_only.mkdir()
+    (meta_only / "model_meta.json").write_text(
+        json.dumps({"engine_version": "2.0", "class_names": ["Benign", "DoS_DDoS"]}),
+        encoding="utf-8",
+    )
+
+    app = create_app(model_dir=meta_only, alert_log_path=tmp_path / "alerts.jsonl")
+    client = TestClient(app)
+
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["status"] == "model_not_loaded"
+
+    records, _ = generate_zeek_records(num_records=5, seed=7)
+    r_det = client.post("/api/detect/zeek", json={"records": records})
+    assert r_det.status_code == 503

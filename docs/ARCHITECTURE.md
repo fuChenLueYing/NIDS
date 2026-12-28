@@ -1,102 +1,112 @@
-# NIDS v2.0 系统架构与核心数学原理 (`Deep-DFC Hybrid Cascade`)
+# NIDS v2.0 系统架构与实现说明（`v2.0.1`）
 
-**NIDS v2.0 (`v2.0.1`)** 在 v1.0（`AFCM-MoE`）基础上重构为 **严格因果 76 维特征 + 端到端可微双池各向异性深度模糊原型 + 异构双范式级联 + 四分集统计护栏 + 实时可解释与漂移闭环** 架构。
+本文档严格按照当前仓库已实现的代码，说明 **NIDS v2.0** 从流量日志采集、76 维特征构建、多分支模型推理到拒识、解释、漂移监测与 Web 展示的完整流程。
 
 ---
 
-## 一、端到端数据流架构
+## 一、总体处理流程
 
 ```mermaid
 flowchart TD
-    A["高速网络镜像 / PCAP"] --> B["Zeek 6/7/8 遥测脚本 (nids_features.zeek)<br/>L3/L4 + TLS 1.3 JA4/JA4S + QUIC/DoH + TCP RTT + 10s 归纳度数"]
-    B --> C["C++20 / Python 76 维严格因果流聚合器<br/>因果滑动窗 [t-2s, t] + [t-10s, t] 归纳主机图谱 + 100 流环形窗 (缺失置 NaN)"]
-    C --> D["双模态零泄漏预处理器 (FlowFeaturePreprocessor v2.0)<br/>同时输出预截断输入越界幅度 e(x)"]
+    A["网络流量 / PCAP"] --> B["Zeek 采集脚本 (nids_features.zeek)<br/>连接统计、TCP 握手时延、TLS/DNS/HTTP、简化 JA4/JA4S、QUIC/DoH 标记"]
+    B --> C["76 维因果特征聚合 (C++20 / Python)<br/>2 秒与 10 秒严格因果滚动窗口 + 最近 100 条连接统计（缺失保持 NaN）"]
+    C --> D["双模式预处理器 (FlowFeaturePreprocessor)<br/>仅在训练拟合折统计参数，并计算预截断越界幅度 e(x)"]
 
-    D -->|"原生 NaN float32 矩阵"| S0["Stage 0: LightGBM 极速早退闸门 (批均摊 &lt;2 µs/流)<br/>校验 P(Attack) &lt; τ_safe"]
-    S0 -->|"明确正常流 (高正常占比场景可选早退)"| PASS["快速放行"]
+    D -->|"保留原生 NaN"| S0["Stage 0: 轻量二分类 LightGBM 筛选（可开关）<br/>若 P(Attack) 低于验证集标定阈值则直接放行"]
+    S0 -->|"高置信正常流"| PASS["直接输出 Benign"]
 
-    S0 -->|"可疑 / 模糊 / 攻击流"| S1A["Stage 1A: 原生 NaN 异构双树<br/>LightGBM (叶子生长) + CatBoost (对称树)"]
-    D -->|"稳健缩放 + 二值缺失掩码"| S1B["Stage 1B: DeepDfcNeuralBranch (ONNX 分块 / CUDA)"]
+    S0 -->|"其余流"| S1A["Stage 1A: 梯度提升树分支<br/>多分类 LightGBM + CatBoost（原生处理 NaN）"]
+    D -->|"稳健缩放值 + 76 维缺失掩码"| S1B["Stage 1B: 深度分支 (PyTorch / ONNX 分块推理)"]
 
-    subgraph DeepBranch["Stage 1B 深度引擎 (单图导出 deep_dfc.onnx)"]
-        M1["PLR 周期数值嵌入 + ICLR 2025 TabM 共享集成 (K=8)"]
-        M2["跨 7 大特征家族双向 Selective-SSM (全序列双端+均值池化)"]
-        M3["Deep-DFC 可微双池对角各向异性 Student-t 模糊原型层<br/>6 正常业务原型 + 12 攻击原型 + 数据驱动防投毒在线 EMA"]
+    subgraph DeepBranch["Stage 1B 深度网络（单文件导出 deep_dfc.onnx）"]
+        M1["PLR 周期数值嵌入 + TabM 参数共享集成 (K=8)"]
+        M2["作用于 7 组特征的双向线性状态空间模块 (Selective-SSM 简化版)"]
+        M3["Deep-DFC 模糊原型层<br/>6 个正常原型 + 12 个攻击原型（Student-t 软归属，可选在线 EMA 微调）"]
         M1 --> M3
         M2 --> M3
     end
 
     S1B --> DeepBranch
-    S1A --> FUSE["温度校准 Log-Linear 元融合<br/>(w_lgbm, w_catboost, w_dfc, T)"]
+    S1A --> FUSE["对数线性加权融合 + 温度缩放<br/>(w_lgbm, w_catboost, w_dfc, T)"]
     M3 --> FUSE
 
-    FUSE --> CONF["Stage 2: 独立校准折 Split Conformal + 三源 OOD 融合<br/>(各向异性原型距离 σ + 模糊熵 + 预截断输入越界 e(x))"]
-    CONF --> EXP["按需 TreeSHAP Top-5 + 原型偏离证据 + MITRE ATT&CK v15+"]
-    EXP --> SOC["安全加固 FastAPI + WebSocket SOC v2.0 看板<br/>(XSS 转义 + API Key + Origin 白名单 + 多切分 ADWIN/PSI)"]
+    FUSE --> CONF["Stage 2: Split Conformal 拒识 + 三项 OOD 综合打分<br/>(最近正常原型距离 + 模糊熵 + 预截断输入越界幅度)"]
+    CONF --> EXP["告警解释与映射：按需 TreeSHAP Top-5 + MITRE ATT&CK 查表"]
+    EXP --> SOC["FastAPI + WebSocket 监控看板 / ECS 日志 / ADWIN+PSI 漂移状态"]
 ```
 
 ---
 
-## 二、76 维零碰撞严格因果规范特征与双模态预处理
+## 二、76 维统一特征与因果时间窗口
 
-相比 v1.0 的 52 维特征，v2.0 消除跨库语义槽位冲突（缺失字段严格保留 IEEE 754 `NaN`），扩展为 **7 大语义家族共 76 维**：
+v2.0 将不同数据源的网络流统一映射到固定的 76 个特征列（定义见 [schema.py](../src/nids/features/schema.py) 与 [types.hpp](../cpp/include/nids/types.hpp)）。某个数据源未提供的列保持为 IEEE 754 `NaN`，不再借用其他列或强行补 0。
 
-| 序号范围 | 特征家族 | 维度 | 核心内容与因果语义 |
+| 列索引 | 特征分组 | 维数 | 实际包含字段 |
 |---|---|---:|---|
-| `0..11` | `basic_flow_transport` | 12 | 持续时长、协议/服务/连接状态编码、归一化源/目的端口（缺失置 `NaN`）、内外网标记、Land 标志、丢包字节 |
-| `12..23` | `volume_asymmetry` | 12 | 双向字节数、包数、IP 字节数、上下行占比、平均包长 |
-| `24..31` | `rate_timing_burst` | 8 | 字节速率、包速率、平均 IAT、包长不对称度、头部载荷比、突发强度 |
-| `32..39` | `tcp_flags_state` | 8 | SYN/ACK/FIN/RST/PSH/URG 计数、`SYN/(ACK+1)` 与 `RST/(Pkts+1)` |
-| `40..49` | `l7_encrypted_context` | 10 | TLS/DNS/HTTP 存在性与香农熵，新增 `quic_present`、`doh_suspect`、确定性 FNV-1a `ja4_hash_bucket` & `ja4s_hash_bucket` |
-| `50..68` | `packet_timing_tcp_deep` | 19 | 包长 Max/Min/Std、前后向包长分布、IAT Std/Max/Min、`src_ttl`/`dst_ttl`、实测 `tcp_rtt_ms`/`tcp_synack_ms`、初始 TCP 窗口、`fwd_seg_size_min`、Active/Idle Mean、`ct_state_ttl` |
-| `69..75` | `inductive_window_graph` | 7 | **严格因果滚动窗 `[t - 2s, t]`**（目的连接数、SYN/REJ 错误率、源连接数与端口扇出）、100 流同服务率、**严格因果 `[t - 10s, t]` 无身份归纳主机图谱联合扇出** $\ln(1 + d_{\text{out}}) + \ln(1 + d_{\text{in}})$ |
+| `0..11` | `basic_flow_transport` | 12 | 持续时长、协议/服务/连接状态编码、归一化源/目的端口、知名/临时端口标志、内外网标志、Land 标志、丢包字节 |
+| `12..23` | `volume_asymmetry` | 12 | 双向字节数、总字节数、双向包数、总包数、IP 层字节数、发起方字节/包占比、双向平均包长 |
+| `24..31` | `rate_timing_burst` | 8 | 总速率、双向字节速率、包速率、平均包间隔、包长不对称度、包头占比、突发乘积项 |
+| `32..39` | `tcp_flags_state` | 8 | SYN/ACK/FIN/RST/PSH/URG 计数、`SYN/(ACK+1)`、`RST/(TotalPkts+1)` |
+| `40..49` | `l7_encrypted_context` | 10 | TLS/DNS/HTTP 存在标志与字符串香农熵、QUIC 标志（服务名为 `quic` 或 UDP/443）、DoH 启发式标志（常见公共 DoH 域名/URI 规则）、简化 JA4/JA4S 字符串的 FNV-1a 哈希桶 |
+| `50..68` | `packet_timing_tcp_deep` | 19 | 包长 Max/Min/Std、前后向包长统计、包间隔 Std/Max/Min、源/目的 TTL、TCP 握手 RTT 与 SYN-ACK 时延、初始 TCP 窗口、最小前向段长、Active/Idle 均值、`ct_state_ttl`（Zeek 仅输出部分字段，其余保持 `NaN`） |
+| `69..75` | `inductive_window_graph` | 7 | 2 秒严格因果窗口内的目的连接数、SYN/REJ 错误率、源连接数与目的端口多样性；最近 100 条连接同服务占比；10 秒严格因果窗口内的主机连接扇出度 $\ln(1 + d_{\text{out}}) + \ln(1 + d_{\text{in}})$（源出度为不同目的 IP 数，目的入度为不同源 IP 数，**不把 IP 地址输入模型**） |
 
-### 离线与在线因果一致性及双模态预处理器 (`FlowFeaturePreprocessor`)
-- 离线 Python 适配器（[cicddos2019.py](../src/nids/datasets/cicddos2019.py)）通过 `np.searchsorted` 前缀和与均摊 $O(N)$ 双指针引用计数窗口精确复现 C++20 [feature_aggregator.cpp](../cpp/src/feature_aggregator.cpp) 的严格因果语义，保证单流仅依赖当前及历史记录。
-- 预处理器仅在训练折 `fit` 拟合分位数与稳健缩放参数：
-  - **GBDT 分支 (`transform_for_gbdt`)**：温和截断极端值并保留原生 `np.nan`；
-  - **深度分支 (`transform_with_mask`)**：输出稳健缩放矩阵 $\tilde{\mathbf{x}} \in [-10, 10]^{76}$ 与二值缺失掩码 $\mathbf{m} \in \{0, 1\}^{76}$；
-  - **预截断输入越界度量 (`compute_input_exceedance`)**：在分位数截断之前计算原始特征越出训练集 `[q_low, q_high]` 范围的幅度及稀有特征新激活度 $e(\mathbf{x}) \ge 0$，防止极端畸变 OOD 样本经截断与周期嵌入后折叠回正常区域。
-
----
-
-## 三、核心算法重构：`Deep-DFC` 对角各向异性双池模糊原型与双向 Selective-SSM
-
-### 1. 跨 7 特征家族双向 `Selective-SSM` ([temporal_ssm.py](../src/nids/models/temporal_ssm.py))
-将 76 维特征按 7 个语义家族投影为长度 $L = 7$ 的 Token 序列，分别执行前向扫描 $\mathbf{H}_{\text{fwd}}$ 与翻转序列反向扫描 $\mathbf{H}_{\text{bwd\_rev}}$，并采用覆盖全序列全部 Token 的显式双端+均值池化：
-$$\mathbf{r}_{\text{fwd}} = \frac{1}{2}\left(\bar{\mathbf{h}}_{\text{fwd}} + \mathbf{h}_{\text{fwd}, L}\right), \qquad \mathbf{r}_{\text{bwd}} = \frac{1}{2}\left(\bar{\mathbf{h}}_{\text{bwd\_rev}} + \mathbf{h}_{\text{bwd\_rev}, L}\right)$$
-其中 $\mathbf{h}_{\text{bwd\_rev}, L}$ 经完整反向扫描汇总了全部 $L$ 个家族信息，修正了早期仅读取反转首步的截断问题。
-
-### 2. 有界径向度量空间与逐维对角各向异性 Student-t 模糊原型 ([deep_dfc.py](../src/nids/models/deep_dfc.py))
-骨干表征经光滑有界非线性投影 $\mathbf{z}_i = 6 \cdot \tanh\left(\frac{1}{4}\mathbf{W}\mathbf{h}_i + \mathbf{b}\right) \in (-6, 6)^{64}$（**移除定半径 L2 超球面归一化，完整保留样本到正常原型的径向距离语义**）。双池原型 $\mathcal{P} = \mathcal{P}_{\text{benign}} \cup \mathcal{P}_{\text{attack}}$（$6 + 12 = 18$）为每个原型 $k$ 配备独立可学习**逐维对角精度向量** $\boldsymbol{\pi}_k \in \mathbb{R}_+^{64}$ 与自由度 $\nu_k \ge 1$：
-
-$$d_{ik,\text{aniso}}^2 = \frac{1}{D}\sum_{d=1}^{D} \pi_{kd}\,(z_{id} - p_{kd})^2, \qquad q_{ik} = \left(1 + \frac{d_{ik,\text{aniso}}^2}{\nu_k}\right)^{-\frac{\nu_k + 1}{2}}, \qquad u_{ik} = \frac{q_{ik}}{\sum_{j=1}^{P} q_{ij}}$$
-
-三源几何+输入开放集 OOD 评分由验证集正常流均值与标准差归一化融合：
-$$\text{OOD}(\mathbf{x}_i) = w_d \cdot \max\left(\frac{d_{\min}^{\text{benign}} - \mu_d}{\sigma_d}, 0\right) + w_h \cdot \max\left(\frac{H(\mathbf{u}_i) - \mu_h}{\sigma_h}, 0\right) + 0.5 \cdot \max\left(\frac{e(\mathbf{x}_i) - \mu_e}{\sigma_e}, 0\right)$$
-
-### 3. 防原型坍缩联合损失与数据驱动防投毒在线 EMA
-- 训练目标联合优化 Focal 分类损失、TabM 成员辅助损失及 `Deep-DFC` 双池 Pull/Push Margin + 池内均衡 KL + 原型分离正则；
-- 在线 EMA 原型自适应 (`update_benign_prototypes_ema`) 的 4 道防投毒护栏（联合 Benign 置信门限、验证集 90 分位模糊熵门限、各向异性安全扩张半径 $1.25 r_k$、锚点漂移硬球投影 $\|\mathbf{p}_k - \mathbf{p}_k^{\text{anchor}}\|_2 \le \delta_{\max}$）全部在独立验证集上数据驱动标定，既能吸收温和正常业务漂移（实验压测接受率 51%–58%），又能拦截异常攻击样本混入。
+### 离线与在线窗口一致性及预处理（[preprocessor.py](../src/nids/features/preprocessor.py)）
+- **因果滚动窗口**：离线 Python 适配器（[cicddos2019.py](../src/nids/datasets/cicddos2019.py)）和在线 C++20 聚合器（[feature_aggregator.cpp](../cpp/src/feature_aggregator.cpp)）均按 `[t - W, t]` 统计，单条流只使用当前及更早时间的记录，不使用未来流。
+- **双模式输出**：
+  - 给树模型 (`transform_for_gbdt`)：按训练集分位数温和截断极端值，保留原生 `np.nan`；
+  - 给深度分支 (`transform_with_mask`)：经偏态 `signed_log1p` 和中位数/IQR 稳健缩放后截断至 `[-10, 10]`，缺失位置填 0，同时输出 76 维二值缺失掩码 `missing_mask`；
+  - **预截断输入越界幅度 (`compute_input_exceedance`)**：在截断前统计原始值超出训练集 `[q_low, q_high]` 范围的程度与稀有列异常激活度 $e(\mathbf{x}) \ge 0$，供后续 OOD 评分使用。
 
 ---
 
-## 四、严格四分集 Split Conformal、真实 ADWIN/PSI 与 SOC 安全边界
+## 三、模型分支与数学实现
 
-1. **严格四分集 Split Conformal (`src/nids/runtime/conformal.py`)**：  
-   在训练、早停与融合全过程绝对未见的独立校准折 `conformal_cal` 上计算非一致性分位数 $\hat{q}_{1-\alpha}$。**理论边界**：在测试样本与校准样本满足可交换性 (i.i.d.) 假设时，覆盖率满足有限样本分布无关下界 $\mathbb{P}(Y \in \mathcal{C}(X)) \ge 1 - \alpha$；面对真实跨天/时序分布漂移时，经验覆盖率会相应回落（见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) 第四节实测审计），需结合在线漂移监测触发重校准。
-2. **按需 TreeSHAP + MITRE ATT&CK (`src/nids/runtime/explain.py`)**：  
-   仅对告警流调用 `shap.TreeExplainer`（实测 `11.8–20.9 ms/告警`），输出 Top-5 驱动特征、原型偏离证据与 MITRE ATT&CK v15+ 战术编号；测试强制校验 `method == "TreeSHAP"`。
-3. **真实多切分 ADWIN + 拉普拉斯平滑 PSI (`src/nids/runtime/drift.py`)**：  
-   `AdwinDetector` 基于 Bifet & Gavaldà (SDM 2007) 实现滑动窗内全部合法切分点扫描与调和均值 Bernstein/Hoeffding 界检验，检测到分布突变时自动收缩历史旧窗口；特征分布 PSI 采用 Jeffreys/Laplace (`+0.5`) 平滑消除小样本空桶虚警。
-4. **SOC Web / API 安全加固 (`src/nids/runtime/api.py`, `src/nids/web/index.html`)**：  
-   前端全部不可信网络字段经 `escapeHtml()` 转义并配合 `CSP` / `X-Frame-Options` / `X-Content-Type-Options` 响应头防御存储型 XSS；REST 与 WebSocket 支持可选 `X-API-Key` (`NIDS_API_KEY`) 鉴权及严格 `Origin` 白名单（拦截非法跨站 WebSocket 劫持返回 WS `1008`）。
+### 1. Stage 0 与 Stage 1A（梯度提升树，[gbdt_branch.py](../src/nids/models/gbdt_branch.py)）
+- **Stage 0**：轻量二分类 `LightGBM`（默认 90 棵树），在验证集上按目标攻击召回率（默认 `0.996`）标定放行阈值 `safe_attack_prob_threshold`（限制在 `[0.005, 0.12]`）。当 `enable_early_exit=True` 且流攻击概率低于阈值时直接输出 `Benign`。
+- **Stage 1A**：多分类 `LightGBM` 与 `CatBoost`（均在原生 `NaN` 上训练），采用温和的样本加权防止稀有攻击类别被完全淹没，同时保持正常类权重不低于 `1.0`。
+
+### 2. Stage 1B（深度分支，[deep_dfc_net.py](../src/nids/models/deep_dfc_net.py)、[temporal_ssm.py](../src/nids/models/temporal_ssm.py)、[deep_dfc.py](../src/nids/models/deep_dfc.py)）
+深度分支接收 `(features, missing_mask)` 并整体导出为单个 ONNX 文件 `deep_dfc.onnx`（CPU 推理时按 `batch_size=4096` 分块避免大批量内存峰值）：
+1. **PLR-TabM 主干**：对连续数值做周期性正余弦嵌入（PLR），结合 8 成员参数共享集成（TabM），将缺失掩码显式融入编码。
+2. **7 组特征双向状态空间模块 (`Selective-SSM` 简化实现)**：将 76 维特征按上述 7 个语义分组映射为长度 $L = 7$ 的序列，分别做前向和反向离散线性状态扫描，并取序列均值与末端状态的平均作为正反向摘要（覆盖全部 7 个分组）。注：这是面向 7 组表格特征的纯 PyTorch/ONNX 可导出简化实现，并非面向长序列文本的定制 CUDA Mamba 内核。
+3. **模糊原型层 (`Deep-DFC`)**：
+   - 将主干表征经 $\mathbf{z}_i = 6 \cdot \tanh(\frac{1}{4}\mathbf{W}\mathbf{h}_i + \mathbf{b}) \in (-6, 6)^{64}$ 映射到有界度量空间（不做定半径单位球面归一化，以保留样本距正常中心的径向距离）；
+   - 维护 6 个正常原型与 12 个攻击原型（共 $P = 18$）。每个原型 $k$ 学习独立的逐维正缩放权重（对角精度向量）$\boldsymbol{\pi}_k \in \mathbb{R}_+^{64}$ 与 Student-t 自由度 $\nu_k \ge 1$：
+     $$d_{ik}^2 = \frac{1}{D}\sum_{d=1}^{D} \pi_{kd}(z_{id} - p_{kd})^2, \qquad q_{ik} = \left(1 + \frac{d_{ik}^2}{\nu_k}\right)^{-\frac{\nu_k + 1}{2}}, \qquad u_{ik} = \frac{q_{ik}}{\sum_{j=1}^{P} q_{ij}}$$
+   - 训练损失包含分类 Focal 损失、TabM 各成员辅助损失、正常/攻击双池拉近推远间隔损失、原型负载均衡 KL 损失与原型间分离惩罚。
+
+### 3. 校准融合、OOD 打分与可选在线 EMA
+- **元融合 (`CalibratedMetaFusion`)**：在独立验证折 `val` 上拟合 `LightGBM`、`CatBoost`、`Deep-DFC` 的对数线性融合权重与温度系数 $T$。
+- **综合 OOD 评分**：结合最近正常原型距离 $d_{\min}^{\text{benign}}$、模糊隶属香农熵 $H(\mathbf{u})$ 以及预截断输入越界幅度 $e(\mathbf{x})$，以验证集正常流的均值和标准差归一化后加权求和，阈值取验证集正常流指定分位数（默认 99%）。
+- **可选在线 EMA 正常原型微调（默认关闭）**：仅当 `enable_ema_adaptation=True` 时生效，对输入批次依次检查 4 项条件后才允许小步更新正常原型：
+  1. Stage-0 与融合后的联合正常概率 $\ge$ 验证集标定门限（下限 0.90）；
+  2. 模糊熵 $\le$ 验证集正常流 90 分位；
+  3. 距最近正常原型的距离 $\le 1.25$ 倍验证集标定半径；
+  4. 更新后单原型相对训练初始锚点的 L2 偏移不超过 `0.45`（超出则投影回球面），并支持通过 API 一键回滚至初始锚点。
+
+---
+
+## 四、四分集 Split Conformal、解释、漂移监测与安全设计
+
+1. **严格四分集与 Split Conformal（[v2_trainer.py](../src/nids/training/v2_trainer.py)、[conformal.py](../src/nids/runtime/conformal.py)）**：
+   - 训练阶段将数据切分为 `fit`（约 76%，仅拟合预处理器与模型）、`val`（约 12%，早停、Stage-0 阈值、元融合与原型半径标定）、`conformal_cal`（约 12%，**专门用于计算 Split Conformal 分位数 $\hat{q}_{1-\alpha}$**）以及独立留出 `test`。
+   - **适用前提**：Split Conformal 的有限样本覆盖率下界 $\mathbb{P}(Y \in \mathcal{C}(X)) \ge 1 - \alpha$ 仅在测试样本与校准样本满足可交换性（独立同分布）时成立；当存在跨天或时序分布变化时，实测覆盖率会下降（具体测试数据见 [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md)）。
+2. **告警特征解释与 ATT&CK 映射（[explain.py](../src/nids/runtime/explain.py)）**：
+   - 仅对触发告警的流调用 `shap.TreeExplainer` 解释 `LightGBM` 分支输出，返回贡献最大的前 5 个特征以及最近原型偏离倍数；若运行环境不可用 `shap`，才会退回至按标准化特征绝对值排序并明确标记 `method="FeatureDeviation"`。
+   - MITRE ATT&CK 字段为基于预测类别的静态查表映射，供分析人员参考。
+3. **在线漂移监测（[drift.py](../src/nids/runtime/drift.py)）**：
+   - `AdwinDetector` 按 Bifet & Gavaldà (2007) 在滑动窗内遍历合法切分点并用 Bernstein/Hoeffding 界检测均值突变，触发后自动丢弃旧窗口前缀；
+   - 关键特征分布偏移通过带 `+0.5` 拉普拉斯平滑的 PSI 计算，避免小样本空桶导致数值失真。
+4. **Web 看板与 API 安全（[api.py](../src/nids/runtime/api.py)、[index.html](../src/nids/web/index.html)）**：
+   - 入口清理不可信日志字段中的控制字符与换行并限长；前端所有动态插入 DOM 的字段经过 `escapeHtml()` 转义，HTTP 响应附带 `Content-Security-Policy`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`。
+   - 支持通过 `--api-key` / `NIDS_API_KEY` 启用恒定时间密钥校验；WebSocket `/ws/alerts` 校验 `Origin`（默认仅允许同源及 `localhost` / `127.0.0.1` / `::1`，可通过 `--allowed-origins` / `NIDS_ALLOWED_ORIGINS` 扩展）。
 
 ---
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，v2.0 仅保留模糊原型软归属理念并对底层算法进行了端到端深度度量重构）。
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.0 架构）。
 2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
 3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
 4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.

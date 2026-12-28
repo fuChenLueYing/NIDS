@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hmac
 import json
 import os
 from collections import Counter, deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -15,7 +19,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from nids.datasets.synthetic import generate_zeek_records
-from nids.runtime.detector import DetectionResult, RealtimeNidsDetector
+from nids.runtime.detector import DetectionResult, RealtimeNidsDetector, is_complete_checkpoint
+from nids.runtime.stream import tail_zeek_log
 
 _WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
 _DEFAULT_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
@@ -167,37 +172,67 @@ def create_app(
     alert_log_path: str | Path = "logs/alerts.ecs.jsonl",
     api_key: str | None = None,
     allowed_origins: list[str] | None = None,
+    zeek_log_path: str | Path | None = None,
 ) -> FastAPI:
-    """构建 NIDS v2.0 FastAPI 应用实例（支持可选 API Key 认证与严格 WebSocket Origin 校验）。
+    """构建 NIDS v2.0 FastAPI 应用实例（支持可选 API Key 认证、Origin 校验与 Zeek 日志后台监听）。
 
     安全说明：
-      - 当传入 `api_key` 或设置环境变量 `NIDS_API_KEY` 时，所有检测/控制写端点与 `/ws/alerts`
-        均强制验证 `X-API-Key` 请求头（WebSocket 支持 `X-API-Key` 或 `?token=`）；
-      - `/ws/alerts` 强制校验 `Origin` 白名单（默认仅放行同源与本地回环，可通过 `NIDS_ALLOWED_ORIGINS` 扩展）。
+      - 当传入 `api_key` 或设置环境变量 `NIDS_API_KEY` 时，除 `/api/health` 与 `/` 外，所有接口
+        与 `/ws/alerts` 均强制校验 `X-API-Key`（WebSocket 亦支持 `?token=` 或 `?api_key=`）；
+      - `/ws/alerts` 强制校验 `Origin` 白名单（默认仅放行同源与本地回环，可通过 `NIDS_ALLOWED_ORIGINS` 扩展）；
+      - 若模型目录仅含 JSON 元数据而缺少模型权重（例如全新克隆仓库），服务正常启动并返回 `model_not_loaded`。
     """
-    app = FastAPI(
-        title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek 7/8)",
-        version="2.0.1",
-        description="基于可微深度度量模糊原型 (Deep-DFC)、异构双范式级联与 Split Conformal 零日护栏的实时网络入侵检测系统",
-    )
-
     configured_key = api_key if api_key is not None else os.environ.get("NIDS_API_KEY")
     env_origins = os.environ.get("NIDS_ALLOWED_ORIGINS", "")
     origin_set: set[str] = {o.strip() for o in (allowed_origins or []) if o.strip()}
     origin_set.update(o.strip() for o in env_origins.split(",") if o.strip())
+
+    raw_zeek_log = (
+        str(zeek_log_path)
+        if zeek_log_path is not None
+        else os.environ.get("NIDS_ZEEK_LOG", "").strip()
+    )
+    watch_log_path = Path(raw_zeek_log) if raw_zeek_log else None
+
+    store = TelemetryStore(max_alerts=500, alert_log_path=alert_log_path)
+    detector_box: dict[str, RealtimeNidsDetector | None] = {"instance": None}
+
+    ckpt = Path(model_dir)
+    if is_complete_checkpoint(ckpt):
+        detector_box["instance"] = RealtimeNidsDetector(ckpt)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        watch_task: asyncio.Task[None] | None = None
+        det = detector_box["instance"]
+        if det is not None and watch_log_path is not None:
+
+            async def _watch_loop() -> None:
+                async for rec in tail_zeek_log(watch_log_path, poll_interval_sec=0.25, from_end=True):
+                    res = det.detect_zeek_record(rec)
+                    await store.ingest([res], drift_status=det.get_drift_status())
+
+            watch_task = asyncio.create_task(_watch_loop())
+        try:
+            yield
+        finally:
+            if watch_task is not None:
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch_task
+
+    app = FastAPI(
+        title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek)",
+        version="2.0.1",
+        description="基于可微深度模糊原型 (Deep-DFC)、异构级联与 Split Conformal 拒识机制的入侵检测服务",
+        lifespan=_lifespan,
+    )
 
     def _require_api_key(x_api_key: str | None = Header(default=None, alias="X-API-Key")) -> None:
         if not configured_key:
             return
         if not x_api_key or not hmac.compare_digest(x_api_key, configured_key):
             raise HTTPException(status_code=401, detail="无效或缺失 X-API-Key 认证凭据")
-
-    store = TelemetryStore(max_alerts=500, alert_log_path=alert_log_path)
-    detector_box: dict[str, RealtimeNidsDetector | None] = {"instance": None}
-
-    ckpt = Path(model_dir)
-    if (ckpt / "model_meta.json").exists():
-        detector_box["instance"] = RealtimeNidsDetector(ckpt)
 
     def _get_detector() -> RealtimeNidsDetector:
         det = detector_box["instance"]
@@ -310,9 +345,13 @@ def create_app(
             await websocket.close(code=1008, reason="Forbidden Origin")
             return
 
-        # 2. 若启用了 API Key 认证，强制校验 X-API-Key 头或 token 查询参数
+        # 2. 若启用了 API Key 认证，强制校验 X-API-Key 头或 token / api_key 查询参数
         if configured_key:
-            token = websocket.headers.get("x-api-key") or websocket.query_params.get("token")
+            token = (
+                websocket.headers.get("x-api-key")
+                or websocket.query_params.get("token")
+                or websocket.query_params.get("api_key")
+            )
             if not token or not hmac.compare_digest(token, configured_key):
                 await websocket.close(code=1008, reason="Unauthorized")
                 return

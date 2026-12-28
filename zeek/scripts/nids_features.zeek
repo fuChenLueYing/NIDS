@@ -107,11 +107,13 @@ type ConnL7State: record {
 
     tls_present: bool &default=F;
     tls_version: string &default="";
+    tls_client_ver_code: string &default="00";
     tls_sni_len: count &default=0;
     tls_sni_entropy: double &default=0.0;
     tls_established: bool &default=F;
     tls_has_sni: bool &default=F;
     tls_cipher_cnt: count &default=0;
+    tls_sorted_cipher_cnt: count &default=0;
     tls_ext_cnt: count &default=0;
     tls_ciphers_sig: string &default="";
     tls_server_cipher: count &default=0;
@@ -272,13 +274,8 @@ event ssl_client_hello(c: connection, version: count, record_version: count,
     for ( k in sorted_ciphers )
         cipher_buf += fmt("%04x,", sorted_ciphers[k]);
     st$tls_ciphers_sig = sha256_hash(cipher_buf)[0:12];
-
-    local proto_ch = (get_port_transport_proto(c$id$resp_p) == udp) ? "q" : "t";
-    local sni_ch = st$tls_has_sni ? "d" : "i";
-    st$ja4 = fmt("%s%s%s%02d%02d_%s", proto_ch, tls_ver_code(version), sni_ch,
-                 |sorted_ciphers| > 99 ? 99 : |sorted_ciphers|,
-                 st$tls_ext_cnt > 99 ? 99 : st$tls_ext_cnt,
-                 st$tls_ciphers_sig);
+    st$tls_client_ver_code = tls_ver_code(version);
+    st$tls_sorted_cipher_cnt = |sorted_ciphers|;
     }
 
 event ssl_extension(c: connection, is_client: bool, code: count, val: string)
@@ -463,7 +460,17 @@ event connection_state_remove(c: connection) &priority=-5
         rec$tls_sni_len = l7$tls_sni_len;
         rec$tls_sni_entropy = l7$tls_sni_entropy;
         rec$tls_established = l7$tls_established;
-        rec$ja4 = l7$ja4;
+        if ( l7$tls_ciphers_sig != "" )
+            {
+            local proto_ch = (tp == udp) ? "q" : "t";
+            local sni_ch = l7$tls_has_sni ? "d" : "i";
+            local c_cnt = l7$tls_sorted_cipher_cnt > 99 ? 99 : l7$tls_sorted_cipher_cnt;
+            local e_cnt = l7$tls_ext_cnt > 99 ? 99 : l7$tls_ext_cnt;
+            rec$ja4 = fmt("%s%s%s%02d%02d_%s", proto_ch, l7$tls_client_ver_code, sni_ch,
+                          c_cnt, e_cnt, l7$tls_ciphers_sig);
+            }
+        else
+            rec$ja4 = l7$ja4;
         rec$ja4s = l7$ja4s;
         rec$quic_present = (is_quic || l7$quic_present);
         rec$doh_suspect = l7$doh_suspect;

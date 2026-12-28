@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import shutil
 import subprocess
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -389,22 +391,43 @@ class ZeekStreamExtractor:
 
 
 def find_cpp_core_binary(project_root: str | Path = ".") -> Path | None:
-    """自动定位已编译的 C++20 `nids-core` 可执行文件。"""
-    root = Path(project_root)
-    candidates = [
-        root / "build" / "release" / "nids-core.exe",
-        root / "build" / "release" / "nids-core",
-        root / "build" / "debug" / "nids-core.exe",
-        root / "build" / "debug" / "nids-core",
-        root / "build" / "vs-x64-release" / "nids-core.exe",
-        root / "build" / "vs-x64-debug" / "nids-core.exe",
-        root / "build" / "Release" / "nids-core.exe",
-        root / "build" / "nids-core.exe",
-        root / "build" / "nids-core",
+    """跨平台定位已编译的 C++20 `nids-core` 可执行文件（支持环境变量、PATH 与多目录构建）。"""
+    env_bin = os.environ.get("NIDS_CPP_BINARY", "").strip()
+    if env_bin:
+        env_path = Path(env_bin)
+        if env_path.is_file():
+            return env_path
+
+    which_bin = shutil.which("nids-core")
+    if which_bin:
+        which_path = Path(which_bin)
+        if which_path.is_file():
+            return which_path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    roots = [Path(project_root)]
+    if repo_root not in roots:
+        roots.append(repo_root)
+
+    rel_candidates = [
+        Path("build/release/nids-core.exe"),
+        Path("build/release/nids-core"),
+        Path("build/debug/nids-core.exe"),
+        Path("build/debug/nids-core"),
+        Path("build/vs-x64-release/nids-core.exe"),
+        Path("build/vs-x64-debug/nids-core.exe"),
+        Path("build/Release/nids-core.exe"),
+        Path("build/Release/nids-core"),
+        Path("build/Debug/nids-core.exe"),
+        Path("build/Debug/nids-core"),
+        Path("build/nids-core.exe"),
+        Path("build/nids-core"),
     ]
-    for path in candidates:
-        if path.is_file():
-            return path
+    for root in roots:
+        for rel in rel_candidates:
+            path = root / rel
+            if path.is_file():
+                return path
     return None
 
 

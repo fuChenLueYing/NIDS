@@ -201,17 +201,24 @@ DenseMatrix load_numeric_csv(const std::string& path, bool has_header) {
     std::size_t cols = 0;
 
     while (std::getline(ifs, line)) {
-        if (line.empty() || line == "\r") {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+            line.pop_back();
+        }
+        if (line.empty()) {
             continue;
         }
         std::stringstream ss(line);
         std::string cell;
         std::size_t cur_cols = 0;
         while (std::getline(ss, cell, ',')) {
-            if (cell == "nan" || cell == "NaN" || cell == "NAN" || cell.empty()) {
+            const auto first = cell.find_first_not_of(" \t\r");
+            const auto last = cell.find_last_not_of(" \t\r");
+            const std::string trimmed =
+                (first == std::string::npos) ? "" : cell.substr(first, last - first + 1);
+            if (trimmed == "nan" || trimmed == "NaN" || trimmed == "NAN" || trimmed.empty()) {
                 flat_data.push_back(kMissingFeature);
             } else {
-                flat_data.push_back(std::stod(cell));
+                flat_data.push_back(std::stod(trimmed));
             }
             ++cur_cols;
         }

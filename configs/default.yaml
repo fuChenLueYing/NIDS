@@ -1,8 +1,8 @@
 # =============================================================================
-# NIDS v2.0 核心系统配置 (重构版方案 B: Deep-DFC Hybrid Cascade)
-# 架构: Zeek 7/8 (JA4/QUIC/DoH) -> C++20 76维零碰撞与归纳图谱 ->
-#       Stage-0 极速早退 -> LightGBM/CatBoost + PLR-TabM + Deep-DFC + Temporal-SSM ->
-#       Split Conformal 零日护栏 + TreeSHAP + MITRE ATT&CK
+# NIDS v2.0 默认配置文件 (2.0.1)
+# 流程: Zeek 日志提取 -> C++20/Python 76 维特征聚合 -> Stage-0 快速筛选 ->
+#       LightGBM/CatBoost 与深度分支 (PLR-TabM + SSM + Deep-DFC 原型层) 融合 ->
+#       Split Conformal 拒识 + TreeSHAP 归因 + ADWIN/PSI 漂移监测
 # =============================================================================
 
 project:
@@ -13,7 +13,7 @@ project:
   device: "auto" # auto | cuda | cpu
 
 features:
-  # 统一 76 维零碰撞规范特征体系（严格因果滚动窗 + 原生 NaN / 缺失掩码）
+  # 统一 76 维特征表（保留缺失值 NaN；深度分支额外传入缺失掩码）
   mode: "canonical" # canonical (76 features) | native
   log1p_skew_threshold: 2.0
   clip_quantile_low: 0.0005
@@ -21,12 +21,12 @@ features:
   scaler: "robust" # robust | quantile | standard
 
 v2:
-  # Stage-0 极速早退快筛闸门（批量均摊 < 2 us/流，适合高正常占比场景）
+  # Stage-0 轻量二分类筛选树（用于快速放行高置信正常流；可按需在 runtime 中关闭）
   stage0_n_estimators: 90
   stage0_num_leaves: 31
   stage0_target_recall: 0.996
 
-  # Stage-1A 原生 NaN 异构树分支 (LightGBM + CatBoost)
+  # Stage-1A 梯度提升树分支 (LightGBM + CatBoost，原生处理 NaN)
   lgbm_n_estimators: 450
   lgbm_num_leaves: 63
   lgbm_learning_rate: 0.05
@@ -35,7 +35,7 @@ v2:
   catboost_depth: 6
   catboost_learning_rate: 0.07
 
-  # Stage-1B 深度分支 (PLR-TabM + Selective-SSM + Deep-DFC 可微双池模糊原型)
+  # Stage-1B 深度分支 (PLR-TabM + 7 组双向状态空间模块 + Deep-DFC Student-t 原型层)
   tabm_hidden_dim: 192
   tabm_num_blocks: 3
   tabm_ensemble_size: 8
@@ -54,7 +54,7 @@ v2:
   tabm_member_loss_weight: 0.35
   dfc_loss_weight: 0.25
 
-  # Split Conformal 零日护栏 & 防投毒在线 EMA 正常原型自适应
+  # Split Conformal 拒识参数与默认关闭的在线 EMA 原型微调参数
   conformal_alpha: 0.05
   enable_online_ema: false
   ema_decay: 0.005
@@ -62,7 +62,7 @@ v2:
   ema_max_anchor_drift: 0.45
 
 afcm:
-  # v1.0 兼容配置段
+  # v1.0 (AFCM-MoE) 兼容配置段
   num_clusters: 8
   fuzziness: 1.8
   max_iter: 150

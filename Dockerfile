@@ -1,5 +1,5 @@
 # =============================================================================
-# Modern NIDS 2.0 多阶段容器构建文件 (C++20 Core + Python PyTorch/ONNX Engine)
+# NIDS 容器构建文件（C++20 核心程序 + Python 检测服务）
 # =============================================================================
 
 FROM ubuntu:24.04 AS cpp-builder
@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=cpp-builder /src/build/cpp/nids-core /usr/local/bin/nids-core
+COPY --from=cpp-builder /src/build/nids-core /usr/local/bin/nids-core
 COPY pyproject.toml README.md ./
 COPY configs ./configs
 COPY src ./src

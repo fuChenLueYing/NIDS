@@ -1,30 +1,43 @@
-# NIDS v2.0 Zeek 6/7/8 现代加密遥测与安全接入指南
+# Zeek 与 Docker 部署及接入指南（`v2.0.1`）
 
-本指南说明如何在 Linux、WSL2 或 Docker 环境中部署 **Zeek 6/7/8** 传感器，将覆盖 **TLS 1.3 JA4/JA4S、QUIC (HTTP/3)、DoH、TCP 握手 RTT 与 10s 无身份归纳主机图谱** 的结构化 JSONL 遥测流安全接入 **NIDS v2.0 (`Deep-DFC Hybrid Cascade`, `v2.0.1`)** 引擎。
+本文档说明如何在 Linux、WSL2 或 Docker 中运行 Zeek 6/7/8 采集脚本，并将生成的 JSONL 日志接入 NIDS 检测服务。
 
-> **干净克隆提示**：Git 仓库不包含大模型二进制权重文件（`.pt` / `.onnx` / `.cbm` / LightGBM `.txt`）。首次部署前请先执行 `nids train --dataset synthetic --save-dir artifacts/checkpoints/demo`（快速演示）或使用真实数据集训练生成 `artifacts/checkpoints/latest`。
+> **重要前提（干净克隆说明）**：Git 仓库不包含大模型二进制权重文件（`.pt` / `.onnx` / `.cbm` / LightGBM `.txt`）。部署或启动服务前，请先准备模型权重目录（可在本机或容器内运行 `nids train --dataset synthetic --save-dir artifacts/checkpoints/demo` 做快速演示，或使用真实数据集训练至 `artifacts/checkpoints/latest`）。若检查点目录缺少权重，`nids serve` 不会崩溃，而是以 `model_not_loaded` 状态启动并对检测接口返回 HTTP `503`。
 
 ---
 
-## 1. 方式一：Docker Compose 一键部署（推荐）
+## 一、Zeek 脚本实际采集的内容
 
-在 Linux 主机或 Windows WSL2 中先训练或挂载检查点目录，然后执行：
+[zeek/scripts/nids_features.zeek](../zeek/scripts/nids_features.zeek) 会在连接结束时向 `nids_features.log` 写入单行 JSON，包含：
+- 基础五元组、协议、服务、连接状态、`history`、持续时长、双向字节/包数、内外网标记；
+- TCP 握手时延（`tcp_synack_ms` 与 `tcp_rtt_ms`，非 TCP 或未见完整握手时为 `-1.0`，聚合器会转换为 `NaN`）；
+- TLS/DNS/HTTP 基础字段与字符串香农熵；
+- **简化的 JA4 / JA4S 风格握手摘要**（基于 TLS 版本、是否有 SNI、非 GREASE 排序密码套件哈希与扩展计数拼接；注：并非完整的 FoxIO JA4+ 实现，不含 ALPN 与扩展列表哈希）；
+- 基于规则的辅助标记：`quic_present`（服务为 `quic` 或 UDP/443）、`doh_suspect`（匹配常见公共 DoH 域名或 URI 路径）；
+- Zeek 侧 `&create_expire` 滑动窗统计（2 秒连接/错误数、10 秒源出度与目的入度计数）。
+
+---
+
+## 二、方式一：Docker Compose 启动（推荐在 Linux / WSL2 使用）
+
+先确保 `./artifacts/checkpoints/latest` 中已有训练好的权重文件（或修改 `NIDS_MODEL_DIR` 指向已训练目录），然后运行：
 
 ```bash
 export NIDS_CAPTURE_IFACE=eth0
+# 默认仅映射本机 127.0.0.1:8088；如需跨机访问请同时设置 NIDS_BIND_ADDR=0.0.0.0 与 NIDS_API_KEY
 export NIDS_API_KEY="replace-with-strong-random-secret"
 docker compose up -d --build
 ```
 
-启动后：
-- `zeek-sensor` 容器加载 [zeek/scripts/local-nids.zeek](../zeek/scripts/local-nids.zeek)，向 `./logs/zeek/nids_features.log` 实时输出含 JA4/JA4S、QUIC/DoH、TCP RTT 与 10s 主机出入度统计的 JSONL 流；
-- `nids-engine` 容器自动启动安全加固的 FastAPI + WebSocket **SOC v2.0 实时态势看板**（默认 `http://127.0.0.1:8088`）。
+默认编排行为（见 [docker-compose.yml](../docker-compose.yml)）：
+- `zeek-sensor` 使用 `zeek/zeek:7.0` 镜像加载 [local-nids.zeek](../zeek/scripts/local-nids.zeek)，将日志写入 `./logs/zeek/nids_features.log`；
+- `nids-engine` 使用 [Dockerfile](../Dockerfile) 在镜像内编译 C++20 `nids-core` 并安装到 `/usr/local/bin/nids-core`，同时通过环境变量 `NIDS_ZEEK_LOG=/app/logs/zeek/nids_features.log` 在后台增量读取 Zeek 日志、落盘 ECS 告警并通过 Web 看板推送。
 
 ---
 
-## 2. 方式二：原生 Linux / WSL2 安装 Zeek 7 运行
+## 三、方式二：原生 Linux / WSL2 安装 Zeek 运行
 
-### 安装 Zeek 7 (Ubuntu 24.04)
+### 1. 安装 Zeek 7（Ubuntu 24.04 示例）
 ```bash
 echo 'deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_24.04/ /' | sudo tee /etc/apt/sources.list.d/security:zeek.list
 curl -fsSL https://download.opensuse.org/repositories/security:/zeek/xUbuntu_24.04/Release.key | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/security_zeek.gpg > /dev/null
@@ -32,74 +45,86 @@ sudo apt update && sudo apt install -y zeek-7.0
 export PATH="/opt/zeek/bin:$PATH"
 ```
 
-### 离线分析 PCAP 并执行严格因果 76 维特征聚合与批量检测
+### 2. 离线解析 PCAP 并回放检测
 ```bash
-# 1. 使用 Zeek v2.0 套件解析 PCAP 生成 nids_features.log (JSONL)
+# 1. 解析 PCAP 生成 nids_features.log (JSONL)
 zeek -C -r capture.pcap ./zeek/scripts/local-nids.zeek
 
-# 2. (可选) 使用 C++20 核心引擎高速执行严格因果 76 维特征聚合（缺失槽位规范输出 nan）
+# 2. (可选) 使用 C++20 nids-core 将 JSONL 聚合为 76 维特征 CSV（缺失槽位输出 nan）
 ./build/release/nids-core aggregate-zeek \
   --input nids_features.log \
   --output features_76d.csv
 
-# 3. 使用已训练检查点回放并落盘含 TreeSHAP 与 MITRE ATT&CK 的 ECS 告警
+# 3. 使用已训练检查点回放日志并输出 ECS 告警
 nids replay \
   --input-file nids_features.log \
   --model-dir artifacts/checkpoints/latest \
   --alert-log logs/alerts.ecs.jsonl
 ```
 
-### 实时监听网卡并启动安全加固的 SOC v2.0 看板
+### 3. 实时抓包并启动 Web 监控服务
 ```bash
+# 终端 1：启动 Zeek 实时采集
 mkdir -p logs/zeek && cd logs/zeek
 sudo zeek -C -i eth0 /path/to/NIDS/zeek/scripts/local-nids.zeek
-```
 
-在检测引擎侧启动 API 与 SOC v2.0 看板：
-```bash
-# 仅本机环回访问（默认最安全配置）
-nids serve --model-dir artifacts/checkpoints/latest --host 127.0.0.1 --port 8088
-
-# 跨网段 / 容器网络暴露时，必须配置 API Key 与可信 Origin 白名单（防止未授权调用与 CSWSH）
+# 终端 2：启动检测服务并监听 Zeek 日志（默认仅绑定本机 127.0.0.1）
 nids serve \
   --model-dir artifacts/checkpoints/latest \
+  --zeek-log logs/zeek/nids_features.log \
+  --host 127.0.0.1 \
+  --port 8088
+```
+
+如需暴露到非本机网络，务必启用密钥认证和 Origin 白名单：
+```bash
+nids serve \
+  --model-dir artifacts/checkpoints/latest \
+  --zeek-log logs/zeek/nids_features.log \
   --host 0.0.0.0 \
   --port 8088 \
   --api-key "$NIDS_API_KEY" \
-  --allowed-origin "https://soc.example.internal"
+  --allowed-origins "https://soc.example.internal"
 ```
 
 ---
 
-## 3. 安全控制与在线运维接口 (REST & WebSocket)
+## 四、环境变量、安全控制与 HTTP / WebSocket 接口
 
-### 安全机制说明
-- **XSS 防护**：所有来自不可信日志的 IP、服务、协议、JA4 指纹及解释字段在入库阶段过滤控制字符并限长，前端渲染统一经 `escapeHtml()` 转义，HTTP 响应默认附带 `Content-Security-Policy`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`。
-- **API 鉴权**：通过 `--api-key` 或环境变量 `NIDS_API_KEY` 开启后，全部 `/api/*`（`/api/health` 除外）需携带请求头 `X-API-Key: <key>`（采用 `hmac.compare_digest` 恒定时间比对）；`/ws/alerts` 支持 `X-API-Key` 请求头或 `?api_key=<key>` 查询参数。
-- **WebSocket 来源校验**：`/ws/alerts` 默认仅允许同源环回地址（`http(s)://127.0.0.1:*`、`http(s)://localhost:*`、`http(s)://[::1]:*`）或 `--allowed-origin` / `NIDS_ALLOWED_ORIGINS` 白名单中的 Origin，非法跨站 Origin 直接以 WS 关闭码 `1008` 拒绝。
+### 支持的环境变量（`nids serve`）
+- `NIDS_MODEL_DIR`：模型检查点目录（默认 `artifacts/checkpoints/latest`）
+- `NIDS_ALERT_LOG`：ECS 告警落盘路径（默认 `logs/alerts.ecs.jsonl`）
+- `NIDS_ZEEK_LOG`：可选，后台增量监听的 Zeek JSONL 文件路径
+- `NIDS_API_KEY`：可选，启用后所有 `/api/*`（`/api/health` 除外）需携带请求头 `X-API-Key: <key>`；`/ws/alerts` 支持 `X-API-Key` 请求头或 `?token=<key>` / `?api_key=<key>` 查询参数
+- `NIDS_ALLOWED_ORIGINS`：可选，逗号分隔的 WebSocket `Origin` 白名单（默认仅放行同源与 `localhost` / `127.0.0.1` / `::1`，非法跨站来源返回 WS 关闭码 `1008`）
 
-### 接口一览
+### 接口列表
 
-| 接口 | 方法 | 说明 |
+| 路径 | 方法 | 说明 |
 |---|---|---|
-| `/` | `GET` | SOC v2.0 实时威胁感知看板（点击告警展开 TreeSHAP Top-5 与原型偏离证据） |
-| `/api/health` | `GET` | 查询引擎版本、后端 (`onnxruntime+gbdt`)、76 维特征、双池原型数与 Conformal $\alpha$ |
-| `/api/detect/zeek` | `POST` | 批量提交 Zeek JSONL 记录，实时返回 ECS v2.0 + MITRE ATT&CK + TreeSHAP 归因结果 |
-| `/api/drift` | `GET` | 查询在线特征分布（拉普拉斯平滑 PSI）与多切分 ADWIN 拒识率突变监控报告 |
-| `/api/ema/toggle` | `POST` | 动态开关带四重防投毒护栏的在线无标注 EMA 正常原型自适应 |
-| `/api/ema/reset` | `POST` | 一键将在线微调后的正常业务原型回滚至训练锁定锚点 |
-| `/ws/alerts` | `WS` | 实时推送最新威胁告警、Stage-0 早退指标与概念漂移状态 |
+| `/` | `GET` | Web 监控看板（HTML 输出均经转义，附带 CSP 与安全响应头） |
+| `/api/health` | `GET` | 返回服务状态（`ok` 或 `model_not_loaded`）、引擎版本、后端类型、特征维数与类别列表 |
+| `/api/metrics` | `GET` | 返回当前累计流量、告警计数、早退率与类别分布 |
+| `/api/alerts` | `GET` | 返回最近告警列表（默认最多 100 条，上限 500 条） |
+| `/api/detect/zeek` | `POST` | 批量提交 Zeek JSON 记录并返回检测结果与告警解释 |
+| `/api/replay/demo` | `POST` | 生成并检测一批合成 Zeek 记录用于页面演示 |
+| `/api/drift` | `GET` | 返回当前 PSI 与 ADWIN 漂移状态以及最近一次 EMA 更新记录 |
+| `/api/ema/toggle` | `POST` | 动态开关在线 EMA 正常原型微调（默认关闭） |
+| `/api/ema/reset` | `POST` | 将在线微调后的正常原型恢复为训练初始锚点 |
+| `/api/reset` | `POST` | 重置内存统计计数与漂移运行窗口 |
+| `/ws/alerts` | `WS` | 推送最新检测指标、漂移状态与告警事件 |
 
 ---
 
-## 4. 离线仿真与基准复现命令
+## 五、无真实网卡时的快速验证命令
 
 ```bash
-# 1. 快速训练演示模型并回放仿真 Zeek 流量（干净克隆立即可运行）
+# 1. 训练小型演示检查点（使用合成流量）
 nids train --dataset synthetic --save-dir artifacts/checkpoints/demo
-nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/demo --generate-demo
-nids serve --model-dir artifacts/checkpoints/demo --host 127.0.0.1 --port 8088
 
-# 2. 在本地三大真实数据集目录上一键复现全量同源 v1.0 vs v2.0 基准与压测
-nids benchmark --data-dir /path/to/datasets_root --output-json artifacts/benchmark_results_v2.json
+# 2. 生成并回放仿真 Zeek JSONL
+nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/demo --generate-demo
+
+# 3. 启动本机看板
+nids serve --model-dir artifacts/checkpoints/demo --host 127.0.0.1 --port 8088
 ```

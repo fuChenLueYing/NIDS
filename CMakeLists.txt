@@ -4,8 +4,8 @@ if(POLICY CMP0141)
     set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded")
 endif()
 project(ModernNIDS
-    VERSION 1.0.0
-    DESCRIPTION "NIDS v1.0 C++20 Core Engine (AFCM++ & O(1) Zeek Stream Aggregator)"
+    VERSION 2.0.1
+    DESCRIPTION "NIDS C++20 Core Engine (AFCM++ & 76-Dim Causal Zeek Stream Aggregator)"
     LANGUAGES CXX
 )
 
@@ -62,6 +62,8 @@ target_link_libraries(nids-core PRIVATE nids_core_lib)
 if(MSVC)
     target_compile_options(nids-core PRIVATE /W4 /utf-8 /permissive-)
 endif()
+
+install(TARGETS nids-core RUNTIME DESTINATION bin)
 
 # -----------------------------------------------------------------------------
 # CTest 单元测试

@@ -108,6 +108,27 @@ class DetectionResult:
         }
 
 
+def is_complete_checkpoint(directory: str | Path) -> bool:
+    """检查模型目录是否同时包含元数据与推理所需的模型权重文件（兼容干净克隆场景）。"""
+    ckpt = Path(directory)
+    meta_path = ckpt / "model_meta.json"
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+
+    engine_ver = str(meta.get("engine_version", "1.0"))
+    if engine_ver.startswith("2."):
+        has_trees = (ckpt / "stage0_lgbm.txt").is_file() and (
+            ckpt / "lgbm_multiclass.txt"
+        ).is_file()
+        has_neural = (ckpt / "deep_dfc.onnx").is_file() or (ckpt / "deep_dfc.pt").is_file()
+        return has_trees and has_neural
+    return (ckpt / "nids_afcm_moe.onnx").is_file() or (ckpt / "model.pt").is_file()
+
+
 class RealtimeNidsDetector:
     """支持 Zeek JSON 实时流输入的端到端检测引擎（自动识别 v2.0 Deep-DFC 与 v1.0 AFCM-MoE）。"""
 

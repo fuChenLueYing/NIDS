@@ -28,21 +28,26 @@ inline double sanitize_optional_nonneg(double v) {
 
 StreamFeatureAggregator::StreamFeatureAggregator(double short_window_sec,
                                                  std::size_t conn_window_size,
-                                                 double long_window_sec)
+                                                 double long_window_sec,
+                                                 bool use_external_window_hints)
     : short_window_sec_(short_window_sec),
       conn_window_size_(conn_window_size),
-      long_window_sec_(long_window_sec) {}
+      long_window_sec_(long_window_sec),
+      use_external_window_hints_(use_external_window_hints) {}
 
 void StreamFeatureAggregator::reset() {
-    time_window_.clear();
+    time_window_ = {};
     dst_stats_.clear();
     src_stats_.clear();
-    long_window_.clear();
+    long_window_ = {};
     src_long_dsts_.clear();
     dst_long_srcs_.clear();
     recent_conns_.clear();
     recent_host_stats_.clear();
     total_processed_ = 0;
+    seq_counter_ = 0;
+    has_watermark_ = false;
+    watermark_ts_ = 0.0;
 }
 
 int StreamFeatureAggregator::encode_protocol(const std::string& proto) {
@@ -104,11 +109,11 @@ bool StreamFeatureAggregator::is_rej_error_state(const std::string& state) {
            state == "RSTRH";
 }
 
-void StreamFeatureAggregator::evict_expired(double current_ts) {
-    const double cutoff = current_ts - short_window_sec_;
-    while (!time_window_.empty() && time_window_.front().ts < cutoff) {
-        const WindowEvent ev = std::move(time_window_.front());
-        time_window_.pop_front();
+void StreamFeatureAggregator::evict_expired(double watermark_ts) {
+    const double cutoff = watermark_ts - short_window_sec_;
+    while (!time_window_.empty() && time_window_.top().ts < cutoff) {
+        const WindowEvent ev = time_window_.top();
+        time_window_.pop();
 
         auto dst_it = dst_stats_.find(ev.resp_h);
         if (dst_it != dst_stats_.end()) {
@@ -137,11 +142,11 @@ void StreamFeatureAggregator::evict_expired(double current_ts) {
     }
 }
 
-void StreamFeatureAggregator::evict_expired_long(double current_ts) {
-    const double cutoff = current_ts - long_window_sec_;
-    while (!long_window_.empty() && long_window_.front().ts < cutoff) {
-        const LongGraphEvent ev = std::move(long_window_.front());
-        long_window_.pop_front();
+void StreamFeatureAggregator::evict_expired_long(double watermark_ts) {
+    const double cutoff = watermark_ts - long_window_sec_;
+    while (!long_window_.empty() && long_window_.top().ts < cutoff) {
+        const LongGraphEvent ev = long_window_.top();
+        long_window_.pop();
 
         auto src_it = src_long_dsts_.find(ev.orig_h);
         if (src_it != src_long_dsts_.end()) {
@@ -175,16 +180,21 @@ void StreamFeatureAggregator::evict_expired_long(double current_ts) {
 
 std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     const ZeekFlowRecord& rec) {
-    // 1. 淘汰 2s 短窗与 10s 无身份归纳主机图谱过期连接（均摊 O(1)）
-    evict_expired(rec.ts);
-    evict_expired_long(rec.ts);
+    // 1. 更新单调事件时间水位线并按最小堆淘汰过期事件（兼容 Zeek 长连接乱序到达）
+    if (!has_watermark_ || rec.ts > watermark_ts_) {
+        watermark_ts_ = rec.ts;
+        has_watermark_ = true;
+    }
+    evict_expired(watermark_ts_);
+    evict_expired_long(watermark_ts_);
 
     const bool syn_err = is_syn_error_state(rec.conn_state);
     const bool rej_err = is_rej_error_state(rec.conn_state);
+    const std::uint64_t seq = ++seq_counter_;
 
-    // 写入 2s 滑动窗
-    time_window_.push_back(WindowEvent{
-        rec.ts, rec.orig_h, rec.resp_h, rec.resp_p, rec.service, syn_err, rej_err
+    // 写入 2s 最小堆窗口（若为严重迟到流，计入本条后立即淘汰以免污染后续窗口）
+    time_window_.push(WindowEvent{
+        rec.ts, seq, rec.orig_h, rec.resp_h, rec.resp_p, rec.service, syn_err, rej_err
     });
 
     auto& dst_counter = dst_stats_[rec.resp_h];
@@ -196,10 +206,26 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
     src_counter.conn_cnt += 1;
     src_counter.dport_refcnt[rec.resp_p] += 1;
 
-    // 写入 10s 归纳主机图谱窗口
-    long_window_.push_back(LongGraphEvent{rec.ts, rec.orig_h, rec.resp_h});
+    // 写入 10s 主机扇出度最小堆窗口
+    long_window_.push(LongGraphEvent{rec.ts, seq, rec.orig_h, rec.resp_h});
     src_long_dsts_[rec.orig_h][rec.resp_h] += 1;
     dst_long_srcs_[rec.resp_h][rec.orig_h] += 1;
+
+    const int cur_win2s_dst_cnt = dst_counter.conn_cnt;
+    const int cur_win2s_dst_syn = dst_counter.syn_err_cnt;
+    const int cur_win2s_dst_rej = dst_counter.rej_err_cnt;
+    const int cur_win2s_src_cnt = src_counter.conn_cnt;
+    const int cur_win2s_src_dports = static_cast<int>(src_counter.dport_refcnt.size());
+    const int cur_win10s_src_out = static_cast<int>(src_long_dsts_[rec.orig_h].size());
+    const int cur_win10s_dst_in = static_cast<int>(dst_long_srcs_[rec.resp_h].size());
+
+    // 若当前记录本身已早于水位线窗口下界，读取完本条计数后立刻淘汰以保持窗口洁净
+    if (rec.ts < watermark_ts_ - short_window_sec_) {
+        evict_expired(watermark_ts_);
+    }
+    if (rec.ts < watermark_ts_ - long_window_sec_) {
+        evict_expired_long(watermark_ts_);
+    }
 
     // 2. 更新最近 100 条连接环形窗（均摊 O(1)）
     if (recent_conns_.size() >= conn_window_size_) {
@@ -265,22 +291,29 @@ std::array<double, kCanonicalFeatureDim> StreamFeatureAggregator::process(
         }
     }
 
-    // 融合本地 O(1) 滑动窗与 Zeek 侧传入统计
-    const double win2s_dst_cnt =
-        static_cast<double>(std::max(dst_counter.conn_cnt, rec.win2s_dst_conn_cnt));
-    const double win2s_dst_syn_cnt =
-        static_cast<double>(std::max(dst_counter.syn_err_cnt, rec.win2s_dst_syn_err_cnt));
-    const double win2s_dst_rej_cnt =
-        static_cast<double>(std::max(dst_counter.rej_err_cnt, rec.win2s_dst_rej_err_cnt));
-    const double win2s_src_cnt =
-        static_cast<double>(std::max(src_counter.conn_cnt, rec.win2s_src_conn_cnt));
+    // 默认仅使用聚合器自身的单一窗口统计，避免与 Zeek &create_expire 估算双重叠加
+    const double win2s_dst_cnt = static_cast<double>(
+        use_external_window_hints_ ? std::max(cur_win2s_dst_cnt, rec.win2s_dst_conn_cnt)
+                                   : cur_win2s_dst_cnt);
+    const double win2s_dst_syn_cnt = static_cast<double>(
+        use_external_window_hints_ ? std::max(cur_win2s_dst_syn, rec.win2s_dst_syn_err_cnt)
+                                   : cur_win2s_dst_syn);
+    const double win2s_dst_rej_cnt = static_cast<double>(
+        use_external_window_hints_ ? std::max(cur_win2s_dst_rej, rec.win2s_dst_rej_err_cnt)
+                                   : cur_win2s_dst_rej);
+    const double win2s_src_cnt = static_cast<double>(
+        use_external_window_hints_ ? std::max(cur_win2s_src_cnt, rec.win2s_src_conn_cnt)
+                                   : cur_win2s_src_cnt);
     const double win2s_src_uniq_dports = static_cast<double>(
-        std::max(static_cast<int>(src_counter.dport_refcnt.size()), rec.win2s_src_uniq_dport_cnt));
+        use_external_window_hints_ ? std::max(cur_win2s_src_dports, rec.win2s_src_uniq_dport_cnt)
+                                   : cur_win2s_src_dports);
 
-    const double win10s_src_out_deg = static_cast<double>(std::max(
-        static_cast<int>(src_long_dsts_[rec.orig_h].size()), rec.win10s_src_uniq_dst_cnt));
-    const double win10s_dst_in_deg = static_cast<double>(std::max(
-        static_cast<int>(dst_long_srcs_[rec.resp_h].size()), rec.win10s_dst_uniq_src_cnt));
+    const double win10s_src_out_deg = static_cast<double>(
+        use_external_window_hints_ ? std::max(cur_win10s_src_out, rec.win10s_src_uniq_dst_cnt)
+                                   : cur_win10s_src_out);
+    const double win10s_dst_in_deg = static_cast<double>(
+        use_external_window_hints_ ? std::max(cur_win10s_dst_in, rec.win10s_dst_uniq_src_cnt)
+                                   : cur_win10s_dst_in);
 
     const double win100_same_srv_rate =
         recent_host.total > 0

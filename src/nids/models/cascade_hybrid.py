@@ -250,20 +250,35 @@ class DeepDfcHybridCascade:
             self.neural_branch.to(self.device).eval()
 
     @property
+    def has_live_ema_updates(self) -> bool:
+        """检查 PyTorch 正常原型是否已被在线 EMA 更新（若已更新，静态 ONNX 图中的固定原型已过期）。"""
+        return (
+            self.neural_branch is not None
+            and int(self.neural_branch.dfc.ema_updates_applied.item()) > 0
+        )
+
+    @property
     def backend(self) -> str:
-        return "onnxruntime+gbdt" if self.onnx_session is not None else "pytorch+gbdt"
+        if self.onnx_session is not None and not self.has_live_ema_updates:
+            return "onnxruntime+gbdt"
+        if self.has_live_ema_updates:
+            return f"pytorch-live-ema-{self.device}+gbdt"
+        return f"pytorch-{self.device}+gbdt"
 
     def _run_neural(
         self,
         x_dl: np.ndarray,
         mask: np.ndarray,
+        *,
+        force_pytorch: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """执行 Deep-DFC 深度分支推理（优先 ONNX Runtime，无 ONNX 时走 PyTorch）。
+        """执行 Deep-DFC 深度分支推理（未启用 EMA 时优先 ONNX Runtime；启用或已更新 EMA 时自动走动态 PyTorch）。
 
         Returns:
             (probs, memberships, min_benign_dist, fuzzy_entropy, benign_pool_mass, embedding)
         """
-        if self.onnx_session is not None:
+        use_live_pt = force_pytorch or self.has_live_ema_updates
+        if self.onnx_session is not None and not use_live_pt:
             _, probs, u, min_bd, ent, b_mass, emb = self.onnx_session.predict(x_dl, mask)
             return probs, u, min_bd, ent, b_mass, emb
 
@@ -328,13 +343,21 @@ class DeepDfcHybridCascade:
                 is_ood_suspect=np.zeros(0, dtype=bool),
             )
 
-        # 双模态预处理：GBDT 保留原生 NaN，DL 获取标准化特征 + 二值缺失掩码
+        # 双模态预处理与预截断输入越界检测（必须在 Stage-0 早退前执行，防止越界异常流绕过精判）
         x_gbdt = self.preprocessor.transform_for_gbdt(arr)
+        input_exc = self.preprocessor.compute_input_exceedance(arr)
+        exc_z = np.maximum(
+            (input_exc - self.meta_fusion.ood_exc_mean) / max(self.meta_fusion.ood_exc_std, 0.05),
+            0.0,
+        )
+        exc_blocks_early_exit = (exc_z >= 3.0) | ((0.5 * exc_z) > self.meta_fusion.ood_threshold)
 
-        # Stage 0: 极速快筛（< 10 us）
+        # Stage 0: 轻量快速筛选（对越界异常流强制禁止早退，全部进入 Stage-1 与 Conformal/OOD 精判）
         safe_mask, s0_attack_prob = self.stage0_gate.should_early_exit(x_gbdt)
         if not enable_early_exit:
             safe_mask = np.zeros(n, dtype=bool)
+        else:
+            safe_mask = safe_mask & (~exc_blocks_early_exit)
         need_deep = ~safe_mask
 
         final_probs = np.zeros((n, self.num_classes), dtype=np.float32)
@@ -344,7 +367,7 @@ class DeepDfcHybridCascade:
         nearest_proto_idx = np.zeros(n, dtype=np.int64)
         branch_probs: dict[str, np.ndarray] = {}
 
-        # Stage-0 极速放行的明确正常流直接赋予高置信 Benign 概率（避免昂贵深度推理）
+        # Stage-0 放行的正常流（均已通过预截断输入越界检查）
         if np.any(safe_mask):
             p_att = s0_attack_prob[safe_mask]
             final_probs[safe_mask, 0] = 1.0 - p_att
@@ -359,12 +382,14 @@ class DeepDfcHybridCascade:
             x_gbdt_sub = x_gbdt[idx_deep]
             x_dl_sub, mask_sub = self.preprocessor.transform_with_mask(arr[idx_deep])
 
-            # Stage 1A: 异构树分支（LightGBM + CatBoost 原生 NaN 精判）
+            # Stage 1A: 梯度提升树分支（LightGBM + CatBoost 原生 NaN）
             p_lgbm = self.gbdt_branch.predict_lgbm_proba(x_gbdt_sub)
             p_cb = self.gbdt_branch.predict_catboost_proba(x_gbdt_sub)
 
-            # Stage 1B: Deep-DFC 深度分支（PLR-TabM + Selective-SSM + 双池 Student-t 模糊原型）
-            p_dfc, u_sub, d_sub, e_sub, bm_sub, z_sub = self._run_neural(x_dl_sub, mask_sub)
+            # Stage 1B: 深度分支（启用 EMA 或已存在 EMA 原型漂移时自动运行动态 PyTorch 原型）
+            p_dfc, u_sub, d_sub, e_sub, bm_sub, z_sub = self._run_neural(
+                x_dl_sub, mask_sub, force_pytorch=enable_ema_adaptation
+            )
 
             # 校准元融合
             p_fused = self.meta_fusion.fuse(p_lgbm, p_cb, p_dfc)
@@ -380,9 +405,8 @@ class DeepDfcHybridCascade:
                     branch_probs["catboost"] = p_cb
                 branch_probs["deep_dfc"] = p_dfc
 
-            # 可选：带防投毒四重护栏的在线无标注 EMA 正常原型自适应
+            # 可选：带 4 项数值门限约束的在线无标注 EMA 正常原型微调（生效后后续推理自动走动态 PyTorch）
             if enable_ema_adaptation and self.neural_branch is not None:
-                # 结合 Stage-0 与融合精判置信度，门限由 Deep-DFC 在独立验证集上自动标定
                 joint_benign_prob = np.minimum(1.0 - s0_attack_prob[idx_deep], p_fused[:, 0])
                 ema_report = self.neural_branch.dfc.update_benign_prototypes_ema(
                     z_batch=torch.from_numpy(z_sub),
@@ -391,7 +415,6 @@ class DeepDfcHybridCascade:
                 )
 
         preds = np.argmax(final_probs, axis=1).astype(np.int64)
-        input_exc = self.preprocessor.compute_input_exceedance(arr)
         ood_score = self.meta_fusion.compute_ood_score(
             min_benign_dist, fuzzy_entropy, input_exceedance=input_exc
         )

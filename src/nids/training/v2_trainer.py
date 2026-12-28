@@ -549,32 +549,47 @@ class DeepDfcCascadeTrainer:
                 "pr_auc": brep.binary_pr_auc,
             }
 
-        # 在严格留出测试集上审计 Split Conformal 真实经验覆盖率、95% Wilson CI 与各类拒识率
-        te_conf = conformal_guard.evaluate(full_pred.probs, ood_scores=full_pred.ood_score)
-        covered = sum(
-            1 for i in range(len(y_te)) if int(y_te[i]) in te_conf.prediction_sets[i]
-        )
-        cov_rate = covered / max(len(y_te), 1)
-        cov_lo, cov_hi = _wilson_ci(covered, len(y_te))
-        per_cls_abstain: dict[str, float] = {}
-        for cls_id in sorted(int(c) for c in np.unique(y_te)):
-            mask_c = y_te == cls_id
-            cname = (
-                bundle.class_names[cls_id] if cls_id < len(bundle.class_names) else f"class_{cls_id}"
+        # 在严格留出测试集上分别审计 Full 路径与默认 Early-Exit 路径的 Split Conformal 覆盖率、拒识率与早退漏放率
+        def _audit_conformal_path(pred_obj: Any) -> dict[str, Any]:
+            dec = conformal_guard.evaluate(pred_obj.probs, ood_scores=pred_obj.ood_score)
+            cov = sum(1 for i in range(len(y_te)) if int(y_te[i]) in dec.prediction_sets[i])
+            c_rate = cov / max(len(y_te), 1)
+            c_lo, c_hi = _wilson_ci(cov, len(y_te))
+            per_cls: dict[str, float] = {}
+            for cls_id in sorted(int(c) for c in np.unique(y_te)):
+                mask_c = y_te == cls_id
+                cname = (
+                    bundle.class_names[cls_id]
+                    if cls_id < len(bundle.class_names)
+                    else f"class_{cls_id}"
+                )
+                per_cls[cname] = round(float(np.mean(dec.is_abstained[mask_c])), 6)
+            attack_mask = y_te != 0
+            escaped_via_s0 = (
+                float(np.mean(pred_obj.stage0_exited[attack_mask])) if np.any(attack_mask) else 0.0
             )
-            per_cls_abstain[cname] = round(float(np.mean(te_conf.is_abstained[mask_c])), 6)
+            return {
+                "mode": conformal_guard.mode,
+                "alpha": v2.conformal_alpha,
+                "target_coverage": round(1.0 - v2.conformal_alpha, 4),
+                "calibration_samples": int(len(y_cal)),
+                "test_samples": int(len(y_te)),
+                "empirical_coverage": round(c_rate, 6),
+                "coverage_wilson_95ci": [round(c_lo, 6), round(c_hi, 6)],
+                "avg_prediction_set_size": round(float(np.mean(dec.set_sizes)), 4),
+                "empty_set_abstain_rate": round(float(np.mean(dec.empty_set_abstained)), 6),
+                "geo_ood_abstain_rate": round(float(np.mean(dec.geo_ood_abstained)), 6),
+                "overall_abstain_rate": round(float(np.mean(dec.is_abstained)), 6),
+                "ood_suspect_rate": round(float(np.mean(pred_obj.is_ood_suspect)), 6),
+                "early_exit_rate": round(float(pred_obj.early_exit_rate), 6),
+                "attack_escaped_via_early_exit_rate": round(escaped_via_s0, 6),
+                "per_class_abstain_rate": per_cls,
+            }
 
-        conformal_test_audit: dict[str, Any] = {
-            "alpha": v2.conformal_alpha,
-            "target_coverage": round(1.0 - v2.conformal_alpha, 4),
-            "calibration_samples": int(len(y_cal)),
-            "test_samples": int(len(y_te)),
-            "empirical_coverage": round(cov_rate, 6),
-            "coverage_wilson_95ci": [round(cov_lo, 6), round(cov_hi, 6)],
-            "avg_prediction_set_size": round(float(np.mean(te_conf.set_sizes)), 4),
-            "overall_abstain_rate": round(float(np.mean(te_conf.is_abstained)), 6),
-            "per_class_abstain_rate": per_cls_abstain,
-        }
+        conformal_test_audit = _audit_conformal_path(full_pred)
+        conformal_test_audit["early_exit_path"] = _audit_conformal_path(fast_pred)
+        cov_rate = float(conformal_test_audit["empirical_coverage"])
+        cov_lo, cov_hi = conformal_test_audit["coverage_wilson_95ci"]
 
         train_seconds = time.perf_counter() - t0
 

@@ -268,8 +268,8 @@ class GbdtEnsembleBranch:
             lgb_params["num_class"] = n_active
 
         dtrain = lgb.Dataset(x_train, label=y_tr_local, weight=sample_w_tr, free_raw_data=False)
-        valid_sets = []
-        callbacks = []
+        valid_sets: list[lgb.Dataset] = []
+        callbacks: list[Any] = []
         if len(y_va_use) > 0:
             dval = lgb.Dataset(x_va_use, label=y_va_use, reference=dtrain, free_raw_data=False)
             valid_sets = [dval]

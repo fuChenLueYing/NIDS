@@ -38,6 +38,7 @@ services:
       - NIDS_ZEEK_LOG=${NIDS_ZEEK_LOG:-/app/logs/zeek/nids_features.log}
       - NIDS_API_KEY=${NIDS_API_KEY:-}
       - NIDS_ALLOWED_ORIGINS=${NIDS_ALLOWED_ORIGINS:-}
+      - NIDS_ALLOW_INSECURE_NO_AUTH=${NIDS_ALLOW_INSECURE_NO_AUTH:-false}
     depends_on:
       - zeek-sensor
     restart: unless-stopped

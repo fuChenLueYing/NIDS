@@ -42,11 +42,14 @@ class FuzzyGatedMetaFusion(nn.Module):
             nn.Linear(hidden_dim // 2, num_clusters),
         )
         # 零初始化末层，使训练初始点严格等价于经典 AFCM 模糊加权集成
-        nn.init.zeros_(self.gate_refiner[-1].weight)
-        nn.init.zeros_(self.gate_refiner[-1].bias)
+        last_linear = self.gate_refiner[-1]
+        assert isinstance(last_linear, nn.Linear)
+        nn.init.zeros_(last_linear.weight)
+        nn.init.zeros_(last_linear.bias)
 
         # 可选全局原始特征上下文支路，弥补局部簇专家可能忽略的全局细粒度信号
         global_emb_dim = hidden_dim // 2 if use_global_skip else 0
+        self.global_encoder: nn.Sequential | None
         if use_global_skip:
             self.global_encoder = nn.Sequential(
                 nn.Linear(in_features, hidden_dim),

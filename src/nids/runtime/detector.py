@@ -126,7 +126,7 @@ def is_complete_checkpoint(directory: str | Path) -> bool:
         ).is_file()
         has_neural = (ckpt / "deep_dfc.onnx").is_file() or (ckpt / "deep_dfc.pt").is_file()
         return has_trees and has_neural
-    return (ckpt / "nids_afcm_moe.onnx").is_file() or (ckpt / "model.pt").is_file()
+    return (ckpt / "nids_afcm_moe.onnx").is_file() or (ckpt / "afcm_moe.pt").is_file()
 
 
 class RealtimeNidsDetector:
@@ -224,7 +224,8 @@ class RealtimeNidsDetector:
         if self.cascade_v2 is not None and self.cascade_v2.neural_branch is not None:
             self.cascade_v2.neural_branch.dfc.reset_ema_to_anchor()
             self.last_ema_report = None
-            return {"status": "reset_to_training_anchors"}
+            self.backend = self.cascade_v2.backend
+            return {"status": "reset_to_training_anchors", "backend": self.backend}
         return {"status": "not_applicable"}
 
     def _infer_v1_matrix(
@@ -258,6 +259,7 @@ class RealtimeNidsDetector:
         per_flow_us = total_us / max(len(metas), 1)
 
         if pred.ema_report is not None:
+            self.backend = self.cascade_v2.backend
             self.last_ema_report = {
                 "total_seen": pred.ema_report.total_seen,
                 "accepted_count": pred.ema_report.accepted_count,
@@ -267,21 +269,21 @@ class RealtimeNidsDetector:
                 "max_anchor_drift": round(pred.ema_report.max_anchor_drift, 4),
             }
 
-        # Split Conformal 零日安全拒识（跳过 Stage-0 极速放行流）
+        # Split Conformal 拒识与 OOD 检查统一覆盖全部流（不再对 Stage-0 放行流屏蔽告警）
         n = len(metas)
         is_abstained = np.zeros(n, dtype=bool)
         set_sizes = np.ones(n, dtype=np.int64)
         if self.conformal_guard is not None:
             conf_dec = self.conformal_guard.evaluate(pred.probs, ood_scores=pred.ood_score)
-            is_abstained = conf_dec.is_abstained & (~pred.stage0_exited)
-            set_sizes = np.where(pred.stage0_exited, 1, conf_dec.set_sizes)
+            is_abstained = conf_dec.is_abstained
+            set_sizes = conf_dec.set_sizes
 
-        # 在线 PSI + ADWIN 漂移监测
+        # 在线 PSI + 双路均值突变漂移监测（同时监测拒识率与原型偏离度）
         x_scaled = self.preprocessor.transform(x_raw)
         if self.drift_monitor is not None:
             self.drift_monitor.update(x_scaled, is_abstained, pred.proto_deviation_sigma)
 
-        # 确定每条流的最终判定标签并收集告警索引，仅对告警流计算毫秒级 TreeSHAP 归因
+        # 确定每条流的最终判定标签并收集告警索引，仅对告警流计算 TreeSHAP 归因
         final_names: list[str] = []
         final_is_attack: list[bool] = []
         final_severity: list[str] = []
@@ -296,7 +298,7 @@ class RealtimeNidsDetector:
                 if pred_idx < len(self.class_names)
                 else f"class_{pred_idx}"
             )
-            is_ood = bool(pred.is_ood_suspect[i] and not pred.stage0_exited[i])
+            is_ood = bool(pred.is_ood_suspect[i])
             abstain = bool(is_abstained[i])
 
             if abstain or (cls_name == "Benign" and is_ood):

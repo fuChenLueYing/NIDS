@@ -212,9 +212,13 @@ def benchmark(
     ),
     checkpoints_root: str = typer.Option("artifacts/checkpoints", help="模型检查点保存根目录"),
     cache_dir: str | None = typer.Option(None, help="可选临时压缩 NPZ 缓存目录"),
+    mode: Literal["sample", "full"] = typer.Option(
+        "sample",
+        help="数据集读取模式: sample (默认配额抽样子集，可在单机数十分钟内完成) | full (无配额全量读取，耗时与内存占用显著提高)",
+    ),
     skip_v1: bool = typer.Option(False, help="若设置则仅运行 v2.0 基准，跳过同源 v1.0 复跑"),
 ) -> None:
-    """运行完全可复现的同源测试集 v1.0 vs v2.0 基准、Conformal 覆盖率审计与实战压测。"""
+    """运行同源测试集 v1.0 vs v2.0 基准、Full/Early-Exit 双路径 Conformal 审计与压测。"""
     cfg = load_config(config_path)
     run_full_benchmark_suite(
         data_dir=data_dir,
@@ -223,6 +227,7 @@ def benchmark(
         checkpoints_root=checkpoints_root,
         cache_dir=cache_dir,
         run_v1_baseline=not skip_v1,
+        sampling_mode=mode,
     )
     console.print(f"[bold green]完整基准与压测结果已写入: {output_json}[/bold green]")
 
@@ -244,22 +249,34 @@ def serve(
         envvar="NIDS_ZEEK_LOG",
         help="可选：后台增量监听的 Zeek JSONL 日志路径（例如 logs/zeek/nids_features.log）",
     ),
-    host: str = typer.Option("127.0.0.1", help="监听地址（暴露到非本机网络时请配置 --api-key）"),
+    host: str = typer.Option("127.0.0.1", help="监听地址（绑定非本地地址时强制要求 --api-key）"),
     port: int = typer.Option(8088, help="监听端口"),
     api_key: str | None = typer.Option(
-        None, envvar="NIDS_API_KEY", help="可选 API 访问密钥（启用后强制校验 X-API-Key）"
+        None, envvar="NIDS_API_KEY", help="API 访问密钥（非本地监听时必须配置）"
     ),
     allowed_origins: str = typer.Option(
         "",
         envvar="NIDS_ALLOWED_ORIGINS",
         help="逗号分隔的 WebSocket Origin 白名单（默认允许同源与本地回环）",
     ),
+    allow_insecure_no_auth: bool = typer.Option(
+        False,
+        envvar="NIDS_ALLOW_INSECURE_NO_AUTH",
+        help="显式允许非本地监听不设 API Key（仅限隔离实验环境，默认拒绝启动 fail-closed）",
+    ),
 ) -> None:
     """启动 FastAPI 入侵检测 API 与 Web 监控看板。"""
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
+        if not allow_insecure_no_auth:
+            console.print(
+                "[bold red][SECURITY ERROR] 拒绝启动：监听非回环地址 "
+                f"'{host}' 但未配置 --api-key / NIDS_API_KEY。"
+                "请设置强随机密钥，或在隔离实验环境显式传入 --allow-insecure-no-auth。[/bold red]"
+            )
+            raise typer.Exit(code=2)
         console.print(
-            "[bold yellow][SECURITY WARNING] 服务正监听非本地地址且未配置 --api-key / NIDS_API_KEY，"
-            "请勿在未配置访问控制的情况下暴露到不可信网络。[/bold yellow]"
+            "[bold yellow][SECURITY WARNING] 已通过 --allow-insecure-no-auth 允许无认证非本地监听，"
+            "切勿暴露至不可信网络。[/bold yellow]"
         )
     if not is_complete_checkpoint(model_dir):
         console.print(

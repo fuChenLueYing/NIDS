@@ -1,15 +1,16 @@
-"""Split Conformal Prediction 分布无关零日安全拒识护栏 (v2.0)。
+"""Split Conformal Prediction 分布无关不确定样本拒识模块 (v2.0)。
 
-数学保证：
-  在独立可交换校准集 {(x_i, y_i)}_{i=1}^n 上计算非一致性分 s_i = 1 - p(y_i | x_i)，
-  取有限样本分位数 q_hat = Quantile(s, ceil((n+1)*(1-alpha))/n)。
-  对任意新流 x，保形预测集 C(x) = {k : 1 - p(k | x) <= q_hat} 满足：
-    P(Y_true in C(x)) >= 1 - alpha （无需假设数据服从高斯或特定分布！）。
+数学构造（标准 Split Conformal）：
+  在全程未参与训练、早停与融合的独立校准集 {(x_i, y_i)}_{i=1}^n 上计算非一致性分
+  s_i = 1 - p(y_i | x_i)，取有限样本分位数：
+    q_hat = Quantile(s, ceil((n + 1) * (1 - alpha)) / n, method="higher")
+  对新流 x 构造预测集 C(x) = {k : 1 - p(k | x) <= q_hat}。
+  当测试流与校准流满足可交换性 (exchangeability / i.i.d.) 时，覆盖率满足
+  P(Y_true in C(x)) >= 1 - alpha；存在真实分布漂移时覆盖率会相应下降。
 
-安全实战价值：
-  - 当 C(x) 为空集（没有任何已知类别满足保形置信边界）或预测集同时跨正常与攻击且
-    Deep-DFC 几何异常分越界时，果断触发 `ZeroDay_Abstain` 安全拒识；
-  - 彻底消灭传统闭集 Softmax 在未知 0-day 攻击上盲目输出“99% 置信 Benign”的致命盲区。
+模式说明：
+  - mode="global"（默认）：使用纯全局分位数 q_hat，不混用部分类别阈值，也不做人工 0.995 截断；
+  - mode="mondrian"：使用完整逐类分位数 class_q_hat[c]（仅当某类在校准集无样本时回退全局 q_hat）。
 """
 
 from __future__ import annotations
@@ -18,27 +19,34 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 
 @dataclass
 class ConformalDecision:
-    """单批流量的保形预测与零日安全拒识输出。"""
+    """单批流量的保形集合构造与拒识判定输出（严格区分集合覆盖与 OOD 触发）。"""
 
     prediction_sets: list[list[int]]
-    set_sizes: np.ndarray           # |C(x)| (B,)
-    nonconformity_scores: np.ndarray  # 1 - max_k p(k|x) (B,)
-    is_abstained: np.ndarray        # 是否触发 ZeroDay_Abstain (B,) bool
-    is_ambiguous: np.ndarray        # |C(x)| > 1 存在多类模糊交界 (B,) bool
+    set_sizes: np.ndarray               # |C(x)| (B,)
+    nonconformity_scores: np.ndarray    # 1 - max_k p(k|x) (B,)
+    is_abstained: np.ndarray            # 综合拒识标记：empty_set | geo_ood (B,) bool
+    is_ambiguous: np.ndarray            # |C(x)| > 1 多类模糊交界 (B,) bool
+    empty_set_abstained: np.ndarray     # 纯 Conformal 空集拒识 (B,) bool
+    geo_ood_abstained: np.ndarray       # 几何/输入 OOD 触发的额外拒识 (B,) bool
 
 
 class SplitConformalGuardrail:
-    """支持全局与按类 (Mondrian) 有限样本保形校准的零日安全拒识护栏。"""
+    """支持纯全局 (global) 或完整逐类 (mondrian) 有限样本 Split Conformal 校准。"""
 
-    def __init__(self, alpha: float = 0.05) -> None:
+    def __init__(
+        self,
+        alpha: float = 0.05,
+        mode: Literal["global", "mondrian"] = "global",
+    ) -> None:
         self.alpha = float(alpha)
+        self.mode: Literal["global", "mondrian"] = mode
         self.q_hat: float = 0.95
         self.class_q_hat: dict[int, float] = {}
         self.geo_ood_q_hat: float = 3.0
@@ -59,7 +67,7 @@ class SplitConformalGuardrail:
         y_cal: np.ndarray,
         ood_scores_cal: np.ndarray | None = None,
     ) -> SplitConformalGuardrail:
-        """在独立验证/校准集上完成分布无关有限样本保形分位数校准。"""
+        """在独立校准集上计算全局与逐类有限样本非一致性分位数。"""
         probs = np.asarray(probs_cal, dtype=np.float64)
         y = np.asarray(y_cal, dtype=np.int64)
         n = len(y)
@@ -74,7 +82,7 @@ class SplitConformalGuardrail:
         self.class_q_hat = {}
         for cls_id in np.unique(y):
             mask = y == cls_id
-            if int(mask.sum()) >= 20:
+            if int(mask.sum()) >= 1:
                 self.class_q_hat[int(cls_id)] = self._finite_sample_quantile(
                     nonconf[mask], self.alpha
                 )
@@ -82,7 +90,6 @@ class SplitConformalGuardrail:
         if ood_scores_cal is not None and len(ood_scores_cal) == n:
             benign_mask = y == 0
             ref = ood_scores_cal[benign_mask] if np.any(benign_mask) else ood_scores_cal
-            # 对几何 OOD 采用更严苛的尾部 alpha/2，防止日常正常波动产生过多误拒识
             self.geo_ood_q_hat = self._finite_sample_quantile(
                 np.asarray(ref, dtype=np.float64), max(self.alpha * 0.2, 0.005)
             )
@@ -96,7 +103,7 @@ class SplitConformalGuardrail:
         probs: np.ndarray,
         ood_scores: np.ndarray | None = None,
     ) -> ConformalDecision:
-        """对一批概率预测执行保形集合构造与零日安全拒识判定。"""
+        """对一批概率预测执行 Split Conformal 集合构造与拒识判定（无人工 0.995 截断）。"""
         p = np.asarray(probs, dtype=np.float64)
         if p.ndim == 1:
             p = p.reshape(1, -1)
@@ -105,18 +112,20 @@ class SplitConformalGuardrail:
         nonconf_matrix = 1.0 - np.clip(p, 0.0, 1.0)
         min_nonconf = np.min(nonconf_matrix, axis=1).astype(np.float32)
 
-        # 每类采用自身 Mondrian 阈值与全局阈值的保守折中，既防稀缺类过严又防正常类过松
-        thresholds = np.array(
-            [
-                min(self.class_q_hat.get(c, self.q_hat), max(self.q_hat, 0.995))
-                for c in range(k)
-            ],
-            dtype=np.float64,
-        )
+        if self.mode == "mondrian":
+            thresholds = np.array(
+                [self.class_q_hat.get(c, self.q_hat) for c in range(k)],
+                dtype=np.float64,
+            )
+        else:
+            # 默认纯全局 Split Conformal：所有类别统一采用无截断的有限样本全局分位数 q_hat
+            thresholds = np.full(k, self.q_hat, dtype=np.float64)
 
         in_set = nonconf_matrix <= thresholds[None, :]
         pred_sets: list[list[int]] = []
         set_sizes = np.zeros(n, dtype=np.int64)
+        empty_abstained = np.zeros(n, dtype=bool)
+        geo_abstained = np.zeros(n, dtype=bool)
         is_abstained = np.zeros(n, dtype=bool)
         is_ambiguous = np.zeros(n, dtype=bool)
 
@@ -126,15 +135,15 @@ class SplitConformalGuardrail:
             sz = len(members)
             set_sizes[i] = sz
             is_ambiguous[i] = sz > 1
-            # 触发安全拒识的两种严谨条件：
-            # 1) 预测集为空（所有已知类均被保形统计拒绝 -> 强分布外未知流）；
-            # 2) 几何 OOD 越界且模型对 Benign 并非绝对确信（防止 0-day 落入 Benign 盲区）。
+
             empty_set = sz == 0
-            geo_breach = (
+            geo_breach = bool(
                 ood_scores is not None
                 and float(ood_scores[i]) > self.geo_ood_q_hat
                 and (0 in members and float(p[i, 0]) < 0.96)
             )
+            empty_abstained[i] = empty_set
+            geo_abstained[i] = geo_breach
             is_abstained[i] = bool(empty_set or geo_breach)
 
         return ConformalDecision(
@@ -143,6 +152,8 @@ class SplitConformalGuardrail:
             nonconformity_scores=min_nonconf,
             is_abstained=is_abstained,
             is_ambiguous=is_ambiguous,
+            empty_set_abstained=empty_abstained,
+            geo_ood_abstained=geo_abstained,
         )
 
     def save(self, path: str | Path) -> Path:
@@ -152,6 +163,7 @@ class SplitConformalGuardrail:
         out.parent.mkdir(parents=True, exist_ok=True)
         payload: dict[str, Any] = {
             "alpha": self.alpha,
+            "mode": self.mode,
             "q_hat": self.q_hat,
             "class_q_hat": {str(k): v for k, v in self.class_q_hat.items()},
             "geo_ood_q_hat": self.geo_ood_q_hat,
@@ -167,7 +179,9 @@ class SplitConformalGuardrail:
         if src.is_dir():
             src = src / "conformal.json"
         payload = json.loads(src.read_text(encoding="utf-8"))
-        guard = cls(alpha=float(payload.get("alpha", 0.05)))
+        raw_mode = str(payload.get("mode", "global"))
+        mode: Literal["global", "mondrian"] = "mondrian" if raw_mode == "mondrian" else "global"
+        guard = cls(alpha=float(payload.get("alpha", 0.05)), mode=mode)
         guard.q_hat = float(payload.get("q_hat", 0.95))
         guard.class_q_hat = {int(k): float(v) for k, v in payload.get("class_q_hat", {}).items()}
         guard.geo_ood_q_hat = float(payload.get("geo_ood_q_hat", 3.0))

@@ -132,15 +132,33 @@ class CicIds2018Adapter(BaseDatasetAdapter):
         )
         if mode == "canonical" and zip_files:
             cap_per_label = max(8000, (max_samples_per_split or 180000) // 10)
-            res = stream_sample_cic_zip_to_canonical(
-                zip_files[0],
-                label_mapper=map_cicids2018_label,
-                per_raw_label_cap=cap_per_label,
-                per_member_benign_cap=max(10000, cap_per_label),
-                seed=seed,
-                return_metadata=True,
-            )
-            x_all, y_all, raw_counts, ts_all, mem_all = res  # type: ignore[misc]
+            x_parts: list[np.ndarray] = []
+            y_parts: list[np.ndarray] = []
+            ts_parts: list[np.ndarray] = []
+            mem_parts: list[np.ndarray] = []
+            raw_counts: dict[str, int] = {}
+            mem_offset = 0
+            for z_idx, zpath in enumerate(zip_files):
+                x_z, y_z, cnt_z, ts_z, mem_z = stream_sample_cic_zip_to_canonical(
+                    zpath,
+                    label_mapper=map_cicids2018_label,
+                    per_raw_label_cap=cap_per_label,
+                    per_member_benign_cap=max(10000, cap_per_label),
+                    seed=seed + z_idx,
+                    return_metadata=True,
+                )
+                x_parts.append(x_z)
+                y_parts.append(y_z)
+                ts_parts.append(ts_z)
+                mem_parts.append(mem_z + mem_offset)
+                mem_offset = int(mem_z.max()) + mem_offset + 1 if len(mem_z) > 0 else mem_offset + 1
+                for k, v in cnt_z.items():
+                    raw_counts[k] = raw_counts.get(k, 0) + v
+
+            x_all = np.vstack(x_parts)
+            y_all = np.concatenate(y_parts)
+            ts_all = np.concatenate(ts_parts)
+            mem_all = np.concatenate(mem_parts)
             x_tr, x_te, y_tr, y_te = chronological_purged_split(
                 x_all, y_all, ts_all, mem_all, test_ratio=0.25, embargo_sec=10.0
             )

@@ -101,12 +101,13 @@
 <body>
   <header>
     <div class="brand">
-      <h1>NIDS v2.0 · Deep-DFC Hybrid Cascade 实时威胁感知看板</h1>
-      <p>Zeek 7/8 (JA4/QUIC/DoH) · 76 维零碰撞特征 · Stage-0 早退 · LightGBM/CatBoost + PLR-TabM + Deep-DFC 双池模糊原型 + Split Conformal + TreeSHAP</p>
+      <h1>NIDS v2.0 · 网络入侵检测监控看板</h1>
+      <p>Zeek 6/7/8 · 76 维流特征 · Stage-0 快速筛选 · LightGBM/CatBoost + Deep-DFC 深度分支 · Split Conformal · TreeSHAP</p>
     </div>
     <div class="controls">
       <span class="pill"><span class="dot" id="ws-dot"></span><span id="backend-label">连接中...</span></span>
-      <button id="ema-btn" onclick="toggleEma()">在线 EMA 自适应: 关</button>
+      <button id="auth-btn" onclick="promptApiKey()" style="display:none">设置 API Key</button>
+      <button id="ema-btn" onclick="toggleEma()">在线 EMA 微调: 关</button>
       <button onclick="resetEma()">回滚锚点</button>
       <button class="primary" onclick="triggerReplay()">回放仿真 Zeek 流 (150 条)</button>
       <button onclick="resetStats()">重置计数</button>
@@ -117,32 +118,32 @@
     <div class="card">
       <div class="kpi-label">总检测连接流</div>
       <div class="kpi-value" id="kpi-total">0</div>
-      <div class="kpi-sub">76 维零碰撞 + 10s 归纳图谱</div>
+      <div class="kpi-sub">76 维特征 + 2s/10s 滑窗统计</div>
     </div>
     <div class="card">
-      <div class="kpi-label">拦截威胁攻击</div>
+      <div class="kpi-label">检测告警数</div>
       <div class="kpi-value" style="color: var(--danger)" id="kpi-attacks">0</div>
       <div class="kpi-sub" id="kpi-attack-rate">攻击占比 0.0%</div>
     </div>
     <div class="card">
-      <div class="kpi-label">Stage-0 极速早退率</div>
+      <div class="kpi-label">Stage-0 快速放行率</div>
       <div class="kpi-value" style="color: var(--ok)" id="kpi-early-exit">0.0%</div>
-      <div class="kpi-sub" id="kpi-early-sub">抗 10G+ 洪泛快通路</div>
+      <div class="kpi-sub" id="kpi-early-sub">高置信正常流快速筛选</div>
     </div>
     <div class="card">
-      <div class="kpi-label">零日 / Conformal 拒识</div>
+      <div class="kpi-label">OOD / Conformal 拒识</div>
       <div class="kpi-value" style="color: var(--critical)" id="kpi-ood">0</div>
-      <div class="kpi-sub" id="kpi-conformal-sub">保形安全护栏 + 原型几何</div>
+      <div class="kpi-sub" id="kpi-conformal-sub">不确定样本拒识计数</div>
     </div>
     <div class="card">
-      <div class="kpi-label">在线概念漂移 (PSI)</div>
+      <div class="kpi-label">在线分布漂移 (PSI)</div>
       <div class="kpi-value drift-stable" id="kpi-drift">STABLE</div>
-      <div class="kpi-sub" id="kpi-drift-sub">Max PSI 0.000 · ADWIN 正常</div>
+      <div class="kpi-sub" id="kpi-drift-sub">Max PSI 0.000 · 滑窗监测正常</div>
     </div>
     <div class="card">
-      <div class="kpi-label">单流平均推理延迟</div>
+      <div class="kpi-label">单流平均推理耗时</div>
       <div class="kpi-value" style="color: var(--accent)" id="kpi-latency">0 µs</div>
-      <div class="kpi-sub">ONNX Runtime + GBDT 级联</div>
+      <div class="kpi-sub">模型推理耗时（不含网络 I/O）</div>
     </div>
   </section>
 
@@ -186,9 +187,9 @@
     </div>
 
     <div class="card">
-      <div class="section-title"><span>SOC 立体可解释研判抽屉 (TreeSHAP + Deep-DFC)</span></div>
+      <div class="section-title"><span>告警特征解释 (TreeSHAP + Deep-DFC)</span></div>
       <div id="explain-panel" class="explain-box" style="color:var(--muted)">
-        点击左侧任意一条告警，即可查看毫秒级 TreeSHAP Top-5 特征贡献、Deep-DFC 原型偏离证据与 MITRE ATT&CK 战术建议。
+        点击左侧任意一条告警，即可查看 Top-5 特征贡献、原型偏离证据与 MITRE ATT&CK 映射参考。
       </div>
     </div>
   </section>
@@ -196,9 +197,11 @@
   <script>
     const alertsCache = [];
     let emaEnabled = false;
+    let authRequired = false;
+    let activeWs = null;
     const VALID_SEV = new Set(['critical', 'high', 'medium', 'low', 'info']);
 
-    // 严格 HTML 实体转义，彻底杜绝不可信流量字段（IP / URI / 服务 / 特征名）引发存储型 XSS
+    // 严格 HTML 实体转义，防止不可信流量字段（IP / URI / 服务 / 特征名）引发存储型 XSS
     function escapeHtml(value) {
       return String(value ?? '')
         .replace(/&/g, '&amp;')
@@ -213,14 +216,45 @@
       return VALID_SEV.has(s) ? s : 'low';
     }
 
+    function getApiKey() {
+      return sessionStorage.getItem('nids_api_key') || '';
+    }
+
+    function promptApiKey(reason) {
+      const msg = reason || '请输入服务启动时配置的 API Key（仅保存在当前标签页 sessionStorage）：';
+      const entered = window.prompt(msg, getApiKey());
+      if (entered !== null) {
+        sessionStorage.setItem('nids_api_key', entered.trim());
+        connectWS();
+      }
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      const key = getApiKey();
+      if (key) headers.set('X-API-Key', key);
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 401) {
+        authRequired = true;
+        document.getElementById('auth-btn').style.display = 'inline-block';
+        promptApiKey('认证失败 (401)，请重新输入正确的 X-API-Key：');
+      }
+      return res;
+    }
+
     async function fetchHealth() {
       try {
         const res = await fetch('/api/health');
         const h = await res.json();
+        authRequired = Boolean(h.auth_required);
         emaEnabled = Boolean(h.enable_ema_adaptation);
+        document.getElementById('auth-btn').style.display = authRequired ? 'inline-block' : 'none';
         updateEmaButton();
         document.getElementById('backend-label').textContent =
           `v${h.engine_version} · ${h.backend} · ${h.num_features}维 · ${h.num_clusters}原型`;
+        if (authRequired && !getApiKey()) {
+          promptApiKey('当前服务已启用 API Key 认证，请输入密钥以连接实时看板：');
+        }
       } catch (e) {
         document.getElementById('backend-label').textContent = '离线';
       }
@@ -228,23 +262,26 @@
 
     function updateEmaButton() {
       const btn = document.getElementById('ema-btn');
-      btn.textContent = `在线 EMA 自适应: ${emaEnabled ? '开 (防投毒护栏)' : '关'}`;
+      btn.textContent = `在线 EMA 微调: ${emaEnabled ? '开 (动态 PyTorch)' : '关'}`;
       btn.className = emaEnabled ? 'active-ema' : '';
     }
 
     async function toggleEma() {
-      const res = await fetch('/api/ema/toggle', {
+      const res = await apiFetch('/api/ema/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: !emaEnabled })
       });
+      if (!res.ok) return;
       const data = await res.json();
       emaEnabled = Boolean(data.enable_ema_adaptation);
       updateEmaButton();
+      fetchHealth();
     }
 
     async function resetEma() {
-      await fetch('/api/ema/reset', { method: 'POST' });
+      const res = await apiFetch('/api/ema/reset', { method: 'POST' });
+      if (res.ok) fetchHealth();
     }
 
     function renderBars(containerId, counts, colorFn, emptyMsg) {
@@ -367,7 +404,7 @@
 
     async function triggerReplay() {
       const seed = Math.floor(Math.random() * 10000);
-      await fetch('/api/replay/demo', {
+      await apiFetch('/api/replay/demo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ num_records: 150, seed })
@@ -375,16 +412,26 @@
     }
 
     async function resetStats() {
-      await fetch('/api/reset', { method: 'POST' });
+      const res = await apiFetch('/api/reset', { method: 'POST' });
+      if (!res.ok) return;
       alertsCache.length = 0;
-      const m = await (await fetch('/api/metrics')).json();
-      renderMetrics(m);
+      const mRes = await apiFetch('/api/metrics');
+      if (mRes.ok) renderMetrics(await mRes.json());
       renderAlerts([]);
     }
 
     function connectWS() {
+      if (activeWs && (activeWs.readyState === WebSocket.OPEN || activeWs.readyState === WebSocket.CONNECTING)) {
+        activeWs.close();
+      }
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(`${proto}://${location.host}/ws/alerts`);
+      activeWs = ws;
+      ws.onopen = () => {
+        if (authRequired || getApiKey()) {
+          ws.send(JSON.stringify({ type: 'auth', api_key: getApiKey() }));
+        }
+      };
       ws.onmessage = (evt) => {
         const msg = JSON.parse(evt.data);
         if (msg.metrics) renderMetrics(msg.metrics);
@@ -399,11 +446,16 @@
           renderAlerts(alertsCache);
         }
       };
-      ws.onclose = () => setTimeout(connectWS, 2000);
+      ws.onclose = (evt) => {
+        if (evt.code === 1008) {
+          document.getElementById('ws-dot').style.background = '#ef4444';
+          return;
+        }
+        setTimeout(connectWS, 2500);
+      };
     }
 
-    fetchHealth();
-    connectWS();
+    fetchHealth().then(() => connectWS());
   </script>
 </body>
 </html>

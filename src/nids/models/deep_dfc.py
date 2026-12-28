@@ -51,6 +51,12 @@ class EmaUpdateReport:
 class DeepDfcPrototypeLayer(nn.Module):
     """端到端可微双池各向异性 Student-t 深度度量模糊原型层（支持在线防投毒 EMA 自适应）。"""
 
+    anchor_prototypes: torch.Tensor
+    benign_proto_radius: torch.Tensor
+    benign_entropy_p90: torch.Tensor
+    benign_prob_threshold: torch.Tensor
+    ema_updates_applied: torch.Tensor
+
     def __init__(
         self,
         in_dim: int,

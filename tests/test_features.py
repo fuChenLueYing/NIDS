@@ -99,3 +99,32 @@ def test_zeek_extractor_cpp_python_parity(tmp_path: Path) -> None:
     # 相对误差容忍 1e-6 且 NaN 掩码必须完全逐位一致（验证 76 个特征完全等价）
     assert np.array_equal(np.isnan(py_feats), np.isnan(cpp_feats))
     assert np.allclose(py_feats, cpp_feats, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+
+def test_zeek_out_of_order_and_boundary_cpp_python_parity(tmp_path: Path) -> None:
+    """验证乱序时间戳、相同时间戳与窗口边界下 Python 与 C++20 最小堆聚合器逐位一致。"""
+    import json
+
+    records = [
+        {"ts": 100.0, "uid": "a1", "orig_h": "10.0.0.1", "orig_p": 50001, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
+        {"ts": 100.0, "uid": "a2", "orig_h": "10.0.0.1", "orig_p": 50002, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
+        {"ts": 101.5, "uid": "a3", "orig_h": "10.0.0.1", "orig_p": 50003, "resp_h": "10.0.0.2", "resp_p": 443, "proto": "tcp", "service": "ssl", "conn_state": "SF", "history": "ShADadFf", "duration": 0.2, "orig_bytes": 150, "resp_bytes": 300, "orig_pkts": 3, "resp_pkts": 3},
+        {"ts": 98.0, "uid": "late", "orig_h": "10.0.0.1", "orig_p": 50004, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 3.5, "orig_bytes": 400, "resp_bytes": 500, "orig_pkts": 4, "resp_pkts": 4},
+        {"ts": 102.5, "uid": "a4", "orig_h": "10.0.0.1", "orig_p": 50005, "resp_h": "10.0.0.2", "resp_p": 80, "proto": "tcp", "service": "http", "conn_state": "SF", "history": "ShADadFf", "duration": 0.1, "orig_bytes": 100, "resp_bytes": 200, "orig_pkts": 2, "resp_pkts": 2},
+    ]
+    jsonl_path = tmp_path / "ooo.jsonl"
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    py_feats, _ = ZeekStreamExtractor().extract_jsonl_file(jsonl_path)
+    # ts=100.0(2条) 应在 ts=102.5 (cutoff=100.5) 被准确淘汰，仅余 ts=101.5 与 ts=102.5 共 2 条
+    assert py_feats[0, 69] == 1.0
+    assert py_feats[1, 69] == 2.0
+    assert py_feats[2, 69] == 3.0
+    assert py_feats[4, 69] == 2.0
+
+    cpp_bin = find_cpp_core_binary()
+    if cpp_bin is not None:
+        df_cpp = extract_zeek_via_cpp(jsonl_path, tmp_path / "ooo_cpp.csv", cpp_binary=cpp_bin)
+        cpp_feats = df_cpp.to_numpy(dtype=np.float64)
+        assert np.array_equal(np.isnan(py_feats), np.isnan(cpp_feats))
+        assert np.allclose(py_feats, cpp_feats, rtol=1e-5, atol=1e-5, equal_nan=True)

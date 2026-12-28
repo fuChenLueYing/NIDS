@@ -10,8 +10,8 @@
   "binary_f1": 0.887566,
   "binary_roc_auc": 0.982576,
   "binary_pr_auc": 0.987288,
-  "inference_latency_ms_per_1k": 283.1705,
-  "throughput_flows_per_sec": 3531.44,
+  "inference_latency_ms_per_1k": 305.7534,
+  "throughput_flows_per_sec": 3270.61,
   "active_classes": [
     "Benign",
     "DoS_DDoS",

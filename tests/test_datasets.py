@@ -293,3 +293,39 @@ def test_offline_temporal_context_is_strictly_causal_and_chronological_split() -
     min_te_ts = float(np.min(x_te)) * 2.0
     assert min_te_ts > max_tr_ts + 10.0
 
+
+def test_cic_zip_cross_chunk_temporal_carry_over(tmp_path: Path) -> None:
+    """验证流式读取 CIC Zip 时跨 chunk 传递 10s 尾部上下文，避免 chunk 边界窗口被重置为 1。"""
+    import zipfile
+
+    from nids.datasets.cicddos2019 import map_cicddos_label, stream_sample_cic_zip_to_canonical
+
+    df = _make_mock_cic_df(labels=["Benign"], n=6, ids2018_style=False)
+    df["Timestamp"] = [
+        "2018-12-01 10:00:00.000000",
+        "2018-12-01 10:00:00.200000",
+        "2018-12-01 10:00:00.400000",
+        "2018-12-01 10:00:00.600000",
+        "2018-12-01 10:00:00.800000",
+        "2018-12-01 10:00:01.000000",
+    ]
+    df["Source IP"] = "10.0.0.1"
+    df["Destination IP"] = "192.168.1.99"
+
+    zip_path = tmp_path / "mini_cic.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("day1.csv", df.to_csv(index=False))
+
+    # 强制每块 3 行（拆成 2 个 chunk），无抽样上限
+    x_all, _, _ = stream_sample_cic_zip_to_canonical(
+        zip_path,
+        label_mapper=map_cicddos_label,
+        per_raw_label_cap=None,
+        per_member_benign_cap=None,
+        chunksize=3,
+        seed=42,
+    )
+    idx_win2s = CANONICAL_FEATURES.index("win2s_dst_conn_cnt")
+    # 若未跨 chunk 传递尾部，第 4 条（chunk 2 首行）会错误重置为 1.0；跨 chunk 后应连续递增 1..6
+    assert np.allclose(x_all[:, idx_win2s], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+

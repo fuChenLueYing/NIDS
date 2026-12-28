@@ -129,30 +129,65 @@
   },
   "onnx_max_diff": 6.183981895446777e-07,
   "train_seconds": 256.99,
-  "early_exit_rate_test": 0.259887,
+  "early_exit_rate_test": 0.257907,
   "conformal_alpha": 0.05,
   "conformal_q_hat": 0.890015,
   "conformal_test_audit": {
+    "mode": "global",
     "alpha": 0.05,
     "target_coverage": 0.95,
     "calibration_samples": 21041,
     "test_samples": 82332,
-    "empirical_coverage": 0.811811,
+    "empirical_coverage": 0.919667,
     "coverage_wilson_95ci": [
-      0.809126,
-      0.814466
+      0.91779,
+      0.921504
     ],
-    "avg_prediction_set_size": 1.5577,
-    "overall_abstain_rate": 0.071321,
+    "avg_prediction_set_size": 1.4762,
+    "empty_set_abstain_rate": 0.0,
+    "geo_ood_abstain_rate": 0.007373,
+    "overall_abstain_rate": 0.007373,
+    "ood_suspect_rate": 0.046495,
+    "early_exit_rate": 0.0,
+    "attack_escaped_via_early_exit_rate": 0.0,
     "per_class_abstain_rate": {
-      "Benign": 0.003,
-      "DoS_DDoS": 0.000734,
-      "Reconnaissance": 0.002002,
-      "Exploits": 0.001216,
-      "Fuzzers": 0.006434,
+      "Benign": 0.00973,
+      "DoS_DDoS": 0.003913,
+      "Reconnaissance": 0.004005,
+      "Exploits": 0.004083,
+      "Fuzzers": 0.025239,
       "Malware_Bot": 0.001595,
-      "Generic": 0.301839,
-      "Analysis_Other": 0.001477
+      "Generic": 0.000212,
+      "Analysis_Other": 0.017725
+    },
+    "early_exit_path": {
+      "mode": "global",
+      "alpha": 0.05,
+      "target_coverage": 0.95,
+      "calibration_samples": 21041,
+      "test_samples": 82332,
+      "empirical_coverage": 0.919727,
+      "coverage_wilson_95ci": [
+        0.917852,
+        0.921564
+      ],
+      "avg_prediction_set_size": 1.4759,
+      "empty_set_abstain_rate": 0.0,
+      "geo_ood_abstain_rate": 0.00736,
+      "overall_abstain_rate": 0.00736,
+      "ood_suspect_rate": 0.04647,
+      "early_exit_rate": 0.257907,
+      "attack_escaped_via_early_exit_rate": 0.0,
+      "per_class_abstain_rate": {
+        "Benign": 0.009703,
+        "DoS_DDoS": 0.003913,
+        "Reconnaissance": 0.004005,
+        "Exploits": 0.004083,
+        "Fuzzers": 0.025239,
+        "Malware_Bot": 0.001595,
+        "Generic": 0.000212,
+        "Analysis_Other": 0.017725
+      }
     }
   },
   "branch_ablation": {

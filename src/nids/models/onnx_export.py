@@ -28,23 +28,16 @@ def export_model_to_onnx(
     model_cpu = model.to("cpu").eval()
     dummy = torch.randn(4, model_cpu.in_features, dtype=torch.float32)
 
+    batch_dim = torch.export.Dim("batch_size", min=1, max=65536)
     torch.onnx.export(
         model_cpu,
         (dummy,),
         str(out_path),
-        export_params=True,
         opset_version=opset_version,
-        do_constant_folding=True,
         input_names=["features"],
         output_names=["logits", "probs", "memberships", "min_kernel_dist"],
-        dynamic_axes={
-            "features": {0: "batch_size"},
-            "logits": {0: "batch_size"},
-            "probs": {0: "batch_size"},
-            "memberships": {0: "batch_size"},
-            "min_kernel_dist": {0: "batch_size"},
-        },
-        dynamo=False,
+        dynamic_shapes=({0: batch_dim},),
+        dynamo=True,
     )
 
     max_diff = 0.0

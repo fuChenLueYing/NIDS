@@ -16,7 +16,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, overload
 
 import numpy as np
 import pandas as pd
@@ -685,11 +685,40 @@ def _find_label_column(df: pd.DataFrame) -> str:
     raise ValueError(f"CIC 数据文件缺少 Label 列，当前列: {list(df.columns[:10])}")
 
 
+@overload
 def stream_sample_cic_zip_to_canonical(
     zip_path: Path,
     label_mapper: Callable[[str], int],
-    per_raw_label_cap: int = 25000,
-    per_member_benign_cap: int = 25000,
+    per_raw_label_cap: int | None = 25000,
+    per_member_benign_cap: int | None = 25000,
+    max_chunks_per_member: int | None = None,
+    chunksize: int = 120_000,
+    seed: int = 42,
+    skip_members: tuple[str, ...] = (),
+    return_metadata: Literal[False] = False,
+) -> tuple[np.ndarray, np.ndarray, dict[str, int]]: ...
+
+
+@overload
+def stream_sample_cic_zip_to_canonical(
+    zip_path: Path,
+    label_mapper: Callable[[str], int],
+    per_raw_label_cap: int | None = 25000,
+    per_member_benign_cap: int | None = 25000,
+    max_chunks_per_member: int | None = None,
+    chunksize: int = 120_000,
+    seed: int = 42,
+    skip_members: tuple[str, ...] = (),
+    *,
+    return_metadata: Literal[True],
+) -> tuple[np.ndarray, np.ndarray, dict[str, int], np.ndarray, np.ndarray]: ...
+
+
+def stream_sample_cic_zip_to_canonical(
+    zip_path: Path,
+    label_mapper: Callable[[str], int],
+    per_raw_label_cap: int | None = 25000,
+    per_member_benign_cap: int | None = 25000,
     max_chunks_per_member: int | None = None,
     chunksize: int = 120_000,
     seed: int = 42,
@@ -699,10 +728,10 @@ def stream_sample_cic_zip_to_canonical(
     tuple[np.ndarray, np.ndarray, dict[str, int]]
     | tuple[np.ndarray, np.ndarray, dict[str, int], np.ndarray, np.ndarray]
 ):
-    """零落盘流式读取 `.zip` 内全部 CICFlowMeter CSV，在原始块内计算严格因果 2s/10s 上下文再分层采样为 76 维 float32。
+    """流式读取 `.zip` 内全部 CICFlowMeter CSV，跨块传递 10 秒尾部状态后计算事件时间因果窗口特征。
 
-    当 `return_metadata=True` 时，额外返回每条样本的 `(timestamps_sec, member_ids)`，供调用方执行
-    带时间隔离带 (Embargo) 的严格按时间顺序切分 (Chronological Split)。
+    当 `per_raw_label_cap=None` 且 `per_member_benign_cap=None` 时为无上限全量读取模式；
+    当 `return_metadata=True` 时，额外返回 `(timestamps_sec, member_ids)` 供带隔离带的时序切分使用。
     """
     rng = np.random.default_rng(seed)
     x_chunks: list[np.ndarray] = []
@@ -723,6 +752,7 @@ def stream_sample_cic_zip_to_canonical(
 
         for mem_idx, info in enumerate(sorted(members, key=lambda i: i.file_size)):
             member_benign_taken = 0
+            carry_df: pd.DataFrame | None = None
             with zf.open(info, "r") as head_fh:
                 header_line = head_fh.readline().decode("utf-8", errors="replace").strip()
             raw_cols = header_line.split(",")
@@ -759,42 +789,77 @@ def stream_sample_cic_zip_to_canonical(
                         is_benign = lbl_str.lower() in ("benign", "normal")
 
                         if is_benign:
-                            rem = per_member_benign_cap - member_benign_taken
-                            if rem <= 0:
-                                continue
-                            take = min(len(idx_arr), max(1, min(rem, max(2000, rem // 4))))
-                            chosen = (
-                                rng.choice(idx_arr, size=take, replace=False)
-                                if len(idx_arr) > take
-                                else idx_arr
-                            )
+                            if per_member_benign_cap is None:
+                                chosen = idx_arr
+                            else:
+                                rem = per_member_benign_cap - member_benign_taken
+                                if rem <= 0:
+                                    continue
+                                take = min(len(idx_arr), max(1, min(rem, max(2000, rem // 4))))
+                                chosen = (
+                                    rng.choice(idx_arr, size=take, replace=False)
+                                    if len(idx_arr) > take
+                                    else idx_arr
+                                )
                             member_benign_taken += len(chosen)
                         else:
-                            rem = per_raw_label_cap - global_raw_counts[lbl_str]
-                            if rem <= 0:
-                                continue
-                            if len(idx_arr) <= 2000:
-                                take = min(len(idx_arr), rem)
+                            if per_raw_label_cap is None:
+                                chosen = idx_arr
                             else:
-                                take = min(len(idx_arr), rem, max(2500, per_raw_label_cap // 4))
-                            chosen = (
-                                rng.choice(idx_arr, size=take, replace=False)
-                                if len(idx_arr) > take
-                                else idx_arr
-                            )
+                                rem = per_raw_label_cap - global_raw_counts[lbl_str]
+                                if rem <= 0:
+                                    continue
+                                if len(idx_arr) <= 2000:
+                                    take = min(len(idx_arr), rem)
+                                else:
+                                    take = min(len(idx_arr), rem, max(2500, per_raw_label_cap // 4))
+                                chosen = (
+                                    rng.choice(idx_arr, size=take, replace=False)
+                                    if len(idx_arr) > take
+                                    else idx_arr
+                                )
 
                         global_raw_counts[lbl_str] += len(chosen)
                         selected_indices.append(chosen)
 
+                    # 维护跨 chunk 尾部 10 秒上下文（有界上限 20,000 行）
+                    ts_col_chunk = _pick_str_opt(chunk, ("Timestamp",))
+                    ts_chunk_sec = (
+                        _fast_parse_timestamps_sec(ts_col_chunk)
+                        if ts_col_chunk is not None
+                        else np.full(len(chunk), np.nan, dtype=np.float64)
+                    )
+                    valid_ts_chunk = np.isfinite(ts_chunk_sec)
+                    if np.any(valid_ts_chunk):
+                        tail_cut = float(np.max(ts_chunk_sec[valid_ts_chunk])) - 10.0
+                        tail_idx = np.flatnonzero(valid_ts_chunk & (ts_chunk_sec >= tail_cut))
+                        if len(tail_idx) > 20_000:
+                            tail_idx = tail_idx[-20_000:]
+                        next_carry: pd.DataFrame | None = chunk.iloc[tail_idx].reset_index(drop=True)
+                    else:
+                        next_carry = None
+
                     if not selected_indices:
-                        if info.file_size > 2_000_000_000 and chunk_idx >= 8:
+                        carry_df = next_carry
+                        if (
+                            per_raw_label_cap is not None
+                            and info.file_size > 2_000_000_000
+                            and chunk_idx >= 8
+                        ):
                             break
                         continue
 
                     keep = np.concatenate(selected_indices)
-                    # 关键：在完整未降采样 chunk 上按严格因果滚动窗 [t-W, t] 计算上下文，绝不访问未来流
-                    full_ctx = _compute_temporal_context(chunk, eval_indices=keep)
-                    sub_ctx = {k: v[keep] for k, v in full_ctx.items()}
+                    # 将上一 chunk 尾部 10 秒拼接到当前 chunk 之前，避免 chunk 边界窗口被重置
+                    if carry_df is not None and len(carry_df) > 0:
+                        prefix_len = len(carry_df)
+                        ctx_df = pd.concat([carry_df, chunk], ignore_index=True)
+                    else:
+                        prefix_len = 0
+                        ctx_df = chunk
+                    full_ctx = _compute_temporal_context(ctx_df, eval_indices=keep + prefix_len)
+                    sub_ctx = {k: v[keep + prefix_len] for k, v in full_ctx.items()}
+                    carry_df = next_carry
 
                     sub_df = chunk.iloc[keep].reset_index(drop=True)
                     sub_lbl = raw_lbl.iloc[keep]

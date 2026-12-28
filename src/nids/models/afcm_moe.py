@@ -149,7 +149,8 @@ class AfcmMoeModel(nn.Module):
         torch.save(self.state_dict(), out_dir / "afcm_moe.pt")
 
         meta = {
-            "version": "2.0.0",
+            "engine_version": "1.0",
+            "version": "2.0.2",
             "arch_config": self.arch_config,
             "class_names": class_names,
             "feature_names": feature_names,

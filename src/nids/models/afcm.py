@@ -38,6 +38,10 @@ class AfcmQualityMetrics:
 class AfcmLayer(nn.Module):
     """可追踪导出至 ONNX 的纯张量 AFCM++ 模糊隶属度与核距离推理层。"""
 
+    centers: torch.Tensor
+    beta: torch.Tensor
+    inv_m_minus_1: torch.Tensor
+
     def __init__(
         self,
         centers: torch.Tensor,

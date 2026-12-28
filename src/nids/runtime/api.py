@@ -201,16 +201,42 @@ def create_app(
     if is_complete_checkpoint(ckpt):
         detector_box["instance"] = RealtimeNidsDetector(ckpt)
 
+    watcher_state: dict[str, Any] = {
+        "status": "disabled",
+        "log_path": str(watch_log_path) if watch_log_path is not None else None,
+        "lines_processed": 0,
+        "restarts": 0,
+        "last_error": None,
+    }
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         watch_task: asyncio.Task[None] | None = None
         det = detector_box["instance"]
         if det is not None and watch_log_path is not None:
+            watcher_state["status"] = "running"
 
             async def _watch_loop() -> None:
-                async for rec in tail_zeek_log(watch_log_path, poll_interval_sec=0.25, from_end=True):
-                    res = det.detect_zeek_record(rec)
-                    await store.ingest([res], drift_status=det.get_drift_status())
+                backoff_sec = 1.0
+                while True:
+                    try:
+                        watcher_state["status"] = "running"
+                        async for rec in tail_zeek_log(
+                            watch_log_path, poll_interval_sec=0.25, from_end=True
+                        ):
+                            res = det.detect_zeek_record(rec)
+                            watcher_state["lines_processed"] += 1
+                            await store.ingest([res], drift_status=det.get_drift_status())
+                            backoff_sec = 1.0
+                    except asyncio.CancelledError:
+                        watcher_state["status"] = "stopped"
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        watcher_state["restarts"] += 1
+                        watcher_state["last_error"] = f"{type(exc).__name__}: {exc}"
+                        watcher_state["status"] = "restarting"
+                        await asyncio.sleep(backoff_sec)
+                        backoff_sec = min(backoff_sec * 2.0, 10.0)
 
             watch_task = asyncio.create_task(_watch_loop())
         try:
@@ -220,11 +246,13 @@ def create_app(
                 watch_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await watch_task
+            if watcher_state["status"] != "disabled":
+                watcher_state["status"] = "stopped"
 
     app = FastAPI(
         title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek)",
-        version="2.0.1",
-        description="基于可微深度模糊原型 (Deep-DFC)、异构级联与 Split Conformal 拒识机制的入侵检测服务",
+        version="2.0.2",
+        description="基于可微深度模糊原型 (Deep-DFC)、级联树/神经网络与 Split Conformal 拒识的入侵检测服务",
         lifespan=_lifespan,
     )
 
@@ -259,7 +287,7 @@ def create_app(
         det = detector_box["instance"]
         return {
             "status": "ok" if det is not None else "model_not_loaded",
-            "version": "2.0.1",
+            "version": "2.0.2",
             "auth_required": bool(configured_key),
             "engine_version": det.engine_version if det else "none",
             "architecture": det.meta.get("architecture", "AFCM-MoE") if det else "none",
@@ -274,6 +302,8 @@ def create_app(
                 if (det and det.conformal_guard is not None)
                 else None
             ),
+            "explainer": det.explainer.health_status() if (det and det.explainer) else None,
+            "zeek_watcher": dict(watcher_state),
             "classes": det.class_names if det else [],
         }
 
@@ -345,18 +375,34 @@ def create_app(
             await websocket.close(code=1008, reason="Forbidden Origin")
             return
 
-        # 2. 若启用了 API Key 认证，强制校验 X-API-Key 头或 token / api_key 查询参数
-        if configured_key:
+        # 2. 若启用了 API Key 认证：
+        #    - 非浏览器客户端可在握手请求头直接带 X-API-Key；
+        #    - 浏览器看板在握手后首条 JSON 帧发送 {"type": "auth", "api_key": "..."}（避免密钥出现在 URL 日志中）。
+        header_key = websocket.headers.get("x-api-key")
+        if configured_key and header_key is not None:
+            if not hmac.compare_digest(header_key, configured_key):
+                await websocket.close(code=1008, reason="Unauthorized")
+                return
+            await websocket.accept()
+        elif configured_key:
+            await websocket.accept()
+            try:
+                raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+                auth_msg = json.loads(raw_auth)
+            except Exception:  # noqa: BLE001
+                await websocket.close(code=1008, reason="Auth timeout or invalid payload")
+                return
             token = (
-                websocket.headers.get("x-api-key")
-                or websocket.query_params.get("token")
-                or websocket.query_params.get("api_key")
+                str(auth_msg.get("api_key", ""))
+                if isinstance(auth_msg, dict) and auth_msg.get("type") == "auth"
+                else ""
             )
             if not token or not hmac.compare_digest(token, configured_key):
                 await websocket.close(code=1008, reason="Unauthorized")
                 return
+        else:
+            await websocket.accept()
 
-        await websocket.accept()
         store.websockets.add(websocket)
         det = detector_box["instance"]
         try:

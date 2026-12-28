@@ -129,61 +129,98 @@
   },
   "onnx_max_diff": 3.4794211387634277e-06,
   "train_seconds": 1218.36,
-  "early_exit_rate_test": 0.224908,
+  "early_exit_rate_test": 0.223232,
   "conformal_alpha": 0.05,
   "conformal_q_hat": 0.71746,
   "conformal_test_audit": {
+    "mode": "global",
     "alpha": 0.05,
     "target_coverage": 0.95,
     "calibration_samples": 74949,
     "test_samples": 317508,
-    "empirical_coverage": 0.899392,
+    "empirical_coverage": 0.932509,
     "coverage_wilson_95ci": [
-      0.89834,
-      0.900433
+      0.931631,
+      0.933376
     ],
-    "avg_prediction_set_size": 1.1261,
-    "overall_abstain_rate": 0.019622,
+    "avg_prediction_set_size": 1.0773,
+    "empty_set_abstain_rate": 0.000107,
+    "geo_ood_abstain_rate": 0.001348,
+    "overall_abstain_rate": 0.001455,
+    "ood_suspect_rate": 0.650056,
+    "early_exit_rate": 0.0,
+    "attack_escaped_via_early_exit_rate": 0.0,
     "per_class_abstain_rate": {
-      "Benign": 0.000725,
-      "DoS_DDoS": 0.003443,
-      "Reconnaissance": 0.000286,
-      "Exploits": 0.000305,
-      "Fuzzers": 0.00066,
-      "BruteForce": 0.069654,
-      "WebAttack": 0.021834,
-      "Malware_Bot": 0.0,
-      "Generic": 0.267235,
-      "Analysis_Other": 0.0
+      "Benign": 0.002556,
+      "DoS_DDoS": 0.000264,
+      "Reconnaissance": 0.00143,
+      "Exploits": 0.004699,
+      "Fuzzers": 0.009568,
+      "BruteForce": 0.0,
+      "WebAttack": 0.0,
+      "Malware_Bot": 0.000459,
+      "Generic": 0.000159,
+      "Analysis_Other": 0.002954
+    },
+    "early_exit_path": {
+      "mode": "global",
+      "alpha": 0.05,
+      "target_coverage": 0.95,
+      "calibration_samples": 74949,
+      "test_samples": 317508,
+      "empirical_coverage": 0.932184,
+      "coverage_wilson_95ci": [
+        0.931305,
+        0.933054
+      ],
+      "avg_prediction_set_size": 1.0766,
+      "empty_set_abstain_rate": 0.000107,
+      "geo_ood_abstain_rate": 0.001285,
+      "overall_abstain_rate": 0.001392,
+      "ood_suspect_rate": 0.649861,
+      "early_exit_rate": 0.223232,
+      "attack_escaped_via_early_exit_rate": 0.002401,
+      "per_class_abstain_rate": {
+        "Benign": 0.002398,
+        "DoS_DDoS": 0.000251,
+        "Reconnaissance": 0.00143,
+        "Exploits": 0.004638,
+        "Fuzzers": 0.009568,
+        "BruteForce": 0.0,
+        "WebAttack": 0.0,
+        "Malware_Bot": 0.000459,
+        "Generic": 0.000159,
+        "Analysis_Other": 0.002954
+      }
     }
   },
   "branch_ablation": {
     "lgbm": {
-      "accuracy": 0.8918074505209318,
-      "macro_f1": 0.7174667896200007,
-      "weighted_f1": 0.9046691697192194,
-      "binary_dr": 0.975145662520307,
-      "binary_fpr": 0.12301472979880117,
-      "roc_auc": 0.9928141214921278,
-      "pr_auc": 0.9965710688271385
+      "accuracy": 0.8918389457903423,
+      "macro_f1": 0.7174752684165739,
+      "weighted_f1": 0.9047024908446138,
+      "binary_dr": 0.9751504266256319,
+      "binary_fpr": 0.1229310905627062,
+      "roc_auc": 0.992818819142157,
+      "pr_auc": 0.9965732427924275
     },
     "catboost": {
-      "accuracy": 0.8871965430792295,
-      "macro_f1": 0.7205659803029772,
-      "weighted_f1": 0.9037958056906233,
-      "binary_dr": 0.9824204513513385,
-      "binary_fpr": 0.14487245016495515,
-      "roc_auc": 0.9936061343115146,
-      "pr_auc": 0.9969472753153287
+      "accuracy": 0.8872185897678169,
+      "macro_f1": 0.7205717917753552,
+      "weighted_f1": 0.9038188486317947,
+      "binary_dr": 0.9824395077726379,
+      "binary_fpr": 0.14484457041959017,
+      "roc_auc": 0.993615998694756,
+      "pr_auc": 0.9969520288692093
     },
     "deep_dfc": {
-      "accuracy": 0.8999017347594391,
-      "macro_f1": 0.7254674739667619,
-      "weighted_f1": 0.9126089410256476,
-      "binary_dr": 0.9812865942840264,
-      "binary_fpr": 0.1210817341201617,
-      "roc_auc": 0.9941806586500487,
-      "pr_auc": 0.9972256166826482
+      "accuracy": 0.8999332300288496,
+      "macro_f1": 0.7254758862332868,
+      "weighted_f1": 0.9126420540213154,
+      "binary_dr": 0.9812961224946761,
+      "binary_fpr": 0.12100738813252172,
+      "roc_auc": 0.9941926915302438,
+      "pr_auc": 0.9972319008992397
     }
   }
 }

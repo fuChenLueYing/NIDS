@@ -155,6 +155,27 @@ void test_zeek_parser_and_v2_inductive_graph_aggregator() {
     require(std::fabs(quic_feats[75] - expected_evicted_fanout) < 1e-9,
             "Expired 10s inductive graph entries must be evicted");
 
+    // 4. 乱序到达（模拟 Zeek 长连接结束后晚到更早 start_time）与相同时间戳淘汰边界测试
+    nids::StreamFeatureAggregator ooo_agg(2.0, 100, 10.0, false);
+    nids::ZeekFlowRecord r1;
+    r1.ts = 100.0; r1.orig_h = "10.0.0.1"; r1.resp_h = "10.0.0.2"; r1.resp_p = 80; r1.conn_state = "SF";
+    nids::ZeekFlowRecord r2 = r1;
+    r2.ts = 101.5;
+    nids::ZeekFlowRecord r_late = r1;
+    r_late.ts = 98.0; // 早于 watermark (101.5) - 2.0 = 99.5，属于迟到记录
+    nids::ZeekFlowRecord r3 = r1;
+    r3.ts = 102.5; // cutoff = 100.5，应准确淘汰 ts=100.0（以及已淘汰的 ts=98.0），仅保留 101.5 与 102.5
+
+    const auto f1 = ooo_agg.process(r1);
+    const auto f2 = ooo_agg.process(r2);
+    const auto f_late = ooo_agg.process(r_late);
+    const auto f3 = ooo_agg.process(r3);
+    require(std::fabs(f1[69] - 1.0) < 1e-9, "r1 dst_conn_cnt should be 1");
+    require(std::fabs(f2[69] - 2.0) < 1e-9, "r2 dst_conn_cnt should be 2");
+    require(f_late[69] >= 1.0, "late record should still produce valid >=1 count");
+    require(std::fabs(f3[69] - 2.0) < 1e-9,
+            "Out-of-order late record must NOT block eviction of ts=100.0; r3 should see only r2+r3 (2)");
+
     std::cout << "[PASS] test_zeek_parser_and_v2_inductive_graph_aggregator\n";
 }
 

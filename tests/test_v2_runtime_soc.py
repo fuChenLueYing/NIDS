@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -9,7 +10,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from typer.testing import CliRunner
 
+from nids.cli import app as cli_app
 from nids.config import NidsConfig
 from nids.datasets.synthetic import (
     build_synthetic_bundle,
@@ -21,9 +24,12 @@ from nids.runtime import (
     OnlineDriftMonitor,
     RealtimeNidsDetector,
     SplitConformalGuardrail,
+    ThreatExplainer,
     create_app,
     replay_zeek_jsonl,
 )
+from nids.runtime.detector import is_complete_checkpoint
+from nids.runtime.stream import tail_zeek_log
 from nids.training import DeepDfcCascadeTrainer
 
 
@@ -50,17 +56,21 @@ def test_split_conformal_heldout_empirical_coverage_and_ood_abstention(tmp_path:
     guard.save(tmp_path)
     reloaded = SplitConformalGuardrail.load(tmp_path)
 
-    # 1. 严格留出测试集经验覆盖率必须满足统计界 (>= 1 - alpha - 0.03)
+    # 1. 严格留出测试集经验覆盖率必须满足统计界 (>= 1 - alpha - 0.03) 且无 0.995 人工截断
+    assert reloaded.mode == "global"
     dec_test = reloaded.evaluate(probs_test, ood_scores=ood_test)
     empirical_cov = float(
         np.mean([int(y_test[i]) in dec_test.prediction_sets[i] for i in range(len(y_test))])
     )
     assert empirical_cov >= 1.0 - alpha - 0.03
+    assert dec_test.empty_set_abstained.shape == (len(y_test),)
+    assert dec_test.geo_ood_abstained.shape == (len(y_test),)
 
-    # 2. 均匀高不确定性分布外零日样本 -> 触发空集安全拒识 (ZeroDay_Abstain)
+    # 2. 均匀高不确定性分布外零日样本 -> 触发空集拒识 (ZeroDay_Abstain)
     probs_ood = np.full((10, 4), 0.25, dtype=np.float32)
     dec_ood = reloaded.evaluate(probs_ood, ood_scores=np.full(10, 6.0, dtype=np.float32))
     assert np.all(dec_ood.is_abstained)
+    assert np.all(dec_ood.empty_set_abstained)
 
 
 def test_true_adwin_shrinking_window_and_psi_drift_monitor(tmp_path: Path) -> None:
@@ -103,7 +113,21 @@ def test_true_adwin_shrinking_window_and_psi_drift_monitor(tmp_path: Path) -> No
     assert st_drift["status"] == "drifting"
     assert st_drift["max_psi"] >= 0.25
     assert st_drift["adwin_abstain_drift"] is True
+    assert st_drift["adwin_sigma_drift"] is True
     assert st_drift["adwin_total_drifts"] >= 1
+    assert st_drift["adwin_sigma_total_drifts"] >= 1
+
+    # 流量恢复正常分布后，状态机必须自动从 drifting 恢复为 stable（不得被历史累计漂移永久锁死）
+    for _ in range(4):
+        loaded.update(
+            rng.normal(0.0, 1.0, size=(80, 16)).astype(np.float32),
+            abstain_flags=np.zeros(80, dtype=bool),
+            proto_sigmas=np.full(80, 0.5, dtype=np.float32),
+        )
+    st_recovered = loaded.status()
+    assert st_recovered["status"] in ("stable", "warning")
+    assert st_recovered["adwin_abstain_drift"] is False
+    assert st_recovered["adwin_sigma_drift"] is False
 
 
 def test_v2_realtime_detector_treeshap_security_xss_and_auth(tmp_path: Path) -> None:
@@ -154,10 +178,13 @@ def test_v2_realtime_detector_treeshap_security_xss_and_auth(tmp_path: Path) -> 
     )
     client = TestClient(app)
 
-    # 首页安全头与防 XSS 转义函数校验
+    # 首页安全头、防 XSS 转义与鉴权前端支持校验
     r_home = client.get("/")
     assert r_home.status_code == 200
     assert "escapeHtml" in r_home.text
+    assert "apiFetch" in r_home.text
+    assert "sessionStorage" in r_home.text
+    assert "type: 'auth'" in r_home.text
     assert r_home.headers.get("x-content-type-options") == "nosniff"
     assert r_home.headers.get("x-frame-options") == "DENY"
     assert "content-security-policy" in {k.lower() for k in r_home.headers}
@@ -180,30 +207,70 @@ def test_v2_realtime_detector_treeshap_security_xss_and_auth(tmp_path: Path) -> 
     with (
         pytest.raises(WebSocketDisconnect),
         client.websocket_connect(
-            f"/ws/alerts?token={secret}",
-            headers={"Origin": "https://evil-attacker.example"},
+            "/ws/alerts",
+            headers={"Origin": "https://evil-attacker.example", "X-API-Key": secret},
         ),
     ):
         pass
 
-    # WebSocket 错误 token 必须被拒绝 (1008)
-    with (
-        pytest.raises(WebSocketDisconnect),
-        client.websocket_connect(
-            "/ws/alerts?token=wrong-key",
-            headers={"Origin": "http://127.0.0.1:8088"},
-        ),
-    ):
-        pass
-
-    # WebSocket 合法本机 Origin + 合法 token 正常连通
+    # WebSocket 首帧认证：错误密钥必须被关闭 (1008)
     with client.websocket_connect(
-        f"/ws/alerts?token={secret}",
+        "/ws/alerts",
         headers={"Origin": "http://127.0.0.1:8088"},
-    ) as ws:
-        init_msg = json.loads(ws.receive_text())
+    ) as ws_bad:
+        ws_bad.send_text(json.dumps({"type": "auth", "api_key": "wrong-key"}))
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws_bad.receive_text()
+        assert exc_info.value.code == 1008
+
+    # WebSocket 首帧认证：合法密钥连通并收到 init
+    with client.websocket_connect(
+        "/ws/alerts",
+        headers={"Origin": "http://127.0.0.1:8088"},
+    ) as ws_ok:
+        ws_ok.send_text(json.dumps({"type": "auth", "api_key": secret}))
+        init_msg = json.loads(ws_ok.receive_text())
         assert init_msg["type"] == "init"
         assert "drift" in init_msg
+
+    # WebSocket X-API-Key 请求头方式同样连通（面向非浏览器客户端）
+    with client.websocket_connect(
+        "/ws/alerts",
+        headers={"Origin": "http://127.0.0.1:8088", "X-API-Key": secret},
+    ) as ws_hdr:
+        init_msg = json.loads(ws_hdr.receive_text())
+        assert init_msg["type"] == "init"
+
+    # 3. 回归验证：极端越界 OOD 样本禁止 Stage-0 早退，且启用 EMA 时自动切换动态 PyTorch 并改变推理输出
+    assert detector.cascade_v2 is not None
+    x_extreme = bundle.x_test[:12].copy()
+    x_extreme[:, 12] = 1e11  # 极端 orig_bytes 越界
+    x_extreme[:, 24] = 1e11  # 极端 bytes_per_sec 越界
+    pred_extreme = detector.cascade_v2.predict_batch(x_extreme, enable_early_exit=True)
+    assert not np.any(pred_extreme.stage0_exited), "极端越界样本不应绕过 Stage-1 而被早退放行"
+
+    x_ben = bundle.x_test[bundle.y_test == 0][:64].copy()
+    if len(x_ben) >= 16:
+        assert detector.cascade_v2.backend == "onnxruntime+gbdt"
+        before_ema = detector.cascade_v2.predict_batch(
+            x_ben[:16], enable_early_exit=False, enable_ema_adaptation=False
+        )
+        # 放宽原型门槛确保至少有一批样本触发 EMA 更新以验证动态 PyTorch 切换生效
+        assert detector.cascade_v2.neural_branch is not None
+        detector.cascade_v2.neural_branch.dfc.benign_prob_threshold.fill_(0.5)
+        detector.cascade_v2.neural_branch.dfc.benign_entropy_p90.fill_(0.999)
+        detector.cascade_v2.neural_branch.dfc.benign_proto_radius.fill_(50.0)
+        res_ema = detector.cascade_v2.predict_batch(
+            x_ben, enable_early_exit=False, enable_ema_adaptation=True
+        )
+        assert res_ema.ema_report is not None and res_ema.ema_report.accepted_count > 0
+        assert detector.cascade_v2.backend.startswith("pytorch-live-ema-")
+        after_ema = detector.cascade_v2.predict_batch(
+            x_ben[:16], enable_early_exit=False, enable_ema_adaptation=False
+        )
+        assert float(np.max(np.abs(after_ema.min_benign_dist - before_ema.min_benign_dist))) > 0.0
+        detector.reset_ema_anchors()
+        assert detector.backend == "onnxruntime+gbdt"
 
 
 def test_clean_clone_metadata_only_checkpoint_fails_gracefully(tmp_path: Path) -> None:
@@ -221,7 +288,93 @@ def test_clean_clone_metadata_only_checkpoint_fails_gracefully(tmp_path: Path) -
     r_health = client.get("/api/health")
     assert r_health.status_code == 200
     assert r_health.json()["status"] == "model_not_loaded"
+    assert "zeek_watcher" in r_health.json()
 
     records, _ = generate_zeek_records(num_records=5, seed=7)
     r_det = client.post("/api/detect/zeek", json={"records": records})
     assert r_det.status_code == 503
+
+
+def test_v1_pytorch_only_checkpoint_and_shap_fallback_observability(tmp_path: Path) -> None:
+    """验证 v1 检查点识别 afcm_moe.pt 以及 SHAP 异常降级原因可观测。"""
+    v1_dir = tmp_path / "v1_pt_only"
+    v1_dir.mkdir()
+    (v1_dir / "model_meta.json").write_text(
+        json.dumps({"engine_version": "1.0", "class_names": ["Benign", "DoS_DDoS"]}),
+        encoding="utf-8",
+    )
+    assert not is_complete_checkpoint(v1_dir)
+    (v1_dir / "afcm_moe.pt").write_bytes(b"placeholder")
+    assert is_complete_checkpoint(v1_dir)
+
+    # 传入非法 booster 触发 TreeSHAP init_error，确认状态与降级原因被记录而非静默丢失
+    exp = ThreatExplainer(feature_names=["f0", "f1", "f2"], lgbm_booster=object())
+    health = exp.health_status()
+    assert health["shap_status"] == "init_error"
+    assert health["shap_ready"] is False
+    assert health["last_fallback_reason"] is not None
+
+    out = exp.explain_alerts(
+        x_gbdt_alerts=np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+        x_scaled_alerts=np.array([[0.1, 2.5, -0.3]], dtype=np.float32),
+        pred_class_ids=np.array([1], dtype=np.int64),
+        pred_class_names=["DoS_DDoS"],
+        proto_deviation_sigma=np.array([2.0], dtype=np.float32),
+        fuzzy_entropy=np.array([0.4], dtype=np.float32),
+        nearest_proto_idx=np.array([6], dtype=np.int64),
+        top_k=2,
+    )
+    assert out[0]["method"] == "FeatureDeviation"
+    assert "fallback_reason" in out[0]
+    assert exp.health_status()["fallback_count"] == 1
+
+
+def test_cli_serve_fail_closed_on_non_loopback_without_api_key(tmp_path: Path) -> None:
+    """验证非回环地址未设置 API Key 时默认拒绝启动 (fail-closed)。"""
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_app,
+        ["serve", "--model-dir", str(tmp_path), "--host", "0.0.0.0", "--port", "8099"],
+        env={"NIDS_API_KEY": "", "NIDS_ALLOW_INSECURE_NO_AUTH": "false"},
+    )
+    assert res.exit_code == 2
+
+
+@pytest.mark.asyncio
+async def test_zeek_log_tailer_late_creation_partial_line_malformed_and_truncation(
+    tmp_path: Path,
+) -> None:
+    """验证 Zeek 日志监听：后创建文件不丢首批、半行补全、损坏行跳过、截断重读。"""
+    log_path = tmp_path / "nids_features.log"
+    received: list[dict[str, object]] = []
+
+    async def _consumer() -> None:
+        async for rec in tail_zeek_log(log_path, poll_interval_sec=0.05, from_end=True):
+            received.append(rec)
+            if len(received) >= 6:
+                break
+
+    task = asyncio.create_task(_consumer())
+    await asyncio.sleep(0.12)
+
+    # 1. 启动时尚不存在的文件被创建并立刻批量写入 3 条，必须全部读到（0 丢失）
+    with log_path.open("wb") as fh:
+        fh.write(b'{"uid":"u1","ts":1.0}\n{"uid":"u2","ts":2.0}\n{"uid":"u3","ts":3.0}\n')
+    await asyncio.sleep(0.15)
+    assert [r["uid"] for r in received[:3]] == ["u1", "u2", "u3"]
+
+    # 2. 先写入半行（无换行），稍后再补全后半行 + 换行
+    with log_path.open("ab") as fh:
+        fh.write(b'{"uid":"u4",')
+    await asyncio.sleep(0.12)
+    assert len(received) == 3
+    with log_path.open("ab") as fh:
+        fh.write(b'"ts":4.0}\n{malformed_json_line\n{"uid":"u5","ts":5.0}\n')
+    await asyncio.sleep(0.15)
+    assert [r["uid"] for r in received[:5]] == ["u1", "u2", "u3", "u4", "u5"]
+
+    # 3. 截断重写文件（模拟轮转/清空），必须重置偏移读取新记录
+    with log_path.open("wb") as fh:
+        fh.write(b'{"uid":"u6","ts":6.0}\n')
+    await asyncio.wait_for(task, timeout=2.0)
+    assert [r["uid"] for r in received] == ["u1", "u2", "u3", "u4", "u5", "u6"]

@@ -63,6 +63,9 @@ class DeepDfcArchConfig:
 class DeepDfcNeuralBranch(nn.Module):
     """重构版方案 B 的端到端深度精判与模糊原型引擎。"""
 
+    benign_dist_mean: torch.Tensor
+    benign_dist_std: torch.Tensor
+
     def __init__(self, arch: DeepDfcArchConfig) -> None:
         super().__init__()
         self.arch = arch
@@ -162,10 +165,14 @@ class DeepDfcNeuralBranch(nn.Module):
         """
         out = self.forward_detailed(x, missing_mask)
         dfc_out = out["dfc_out"]
+        logits = out["logits"]
+        probs = out["probs"]
         assert isinstance(dfc_out, DeepDfcOutput)
+        assert isinstance(logits, torch.Tensor)
+        assert isinstance(probs, torch.Tensor)
         return (
-            out["logits"],             # type: ignore[return-value]
-            out["probs"],              # type: ignore[return-value]
+            logits,
+            probs,
             dfc_out.memberships,
             dfc_out.min_benign_dist,
             dfc_out.fuzzy_entropy,
@@ -260,13 +267,12 @@ def export_deep_dfc_to_onnx(
     dummy_x = torch.randn(4, model_cpu.in_features, dtype=torch.float32)
     dummy_m = (torch.rand(4, model_cpu.in_features) > 0.85).to(torch.float32)
 
+    batch_dim = torch.export.Dim("batch_size", min=1, max=65536)
     torch.onnx.export(
         model_cpu,
         (dummy_x, dummy_m),
         str(out_path),
-        export_params=True,
         opset_version=opset_version,
-        do_constant_folding=True,
         input_names=["features", "missing_mask"],
         output_names=[
             "logits",
@@ -277,18 +283,8 @@ def export_deep_dfc_to_onnx(
             "benign_pool_mass",
             "embedding",
         ],
-        dynamic_axes={
-            "features": {0: "batch_size"},
-            "missing_mask": {0: "batch_size"},
-            "logits": {0: "batch_size"},
-            "probs": {0: "batch_size"},
-            "memberships": {0: "batch_size"},
-            "min_benign_dist": {0: "batch_size"},
-            "fuzzy_entropy": {0: "batch_size"},
-            "benign_pool_mass": {0: "batch_size"},
-            "embedding": {0: "batch_size"},
-        },
-        dynamo=False,
+        dynamic_shapes=({0: batch_dim}, {0: batch_dim}),
+        dynamo=True,
     )
 
     max_diff = 0.0
@@ -345,7 +341,8 @@ class OnnxDeepDfcSession:
         n = x.shape[0]
         if n <= batch_size:
             outs = self.session.run(None, {"features": x, "missing_mask": m})
-            return tuple(outs)  # type: ignore[return-value]
+            arrs = [np.asarray(o) for o in outs]
+            return (arrs[0], arrs[1], arrs[2], arrs[3], arrs[4], arrs[5], arrs[6])
 
         chunks: list[list[np.ndarray]] = [[] for _ in range(7)]
         for start in range(0, n, batch_size):
@@ -356,4 +353,5 @@ class OnnxDeepDfcSession:
             )
             for k in range(7):
                 chunks[k].append(np.asarray(outs[k]))
-        return tuple(np.concatenate(c, axis=0) for c in chunks)  # type: ignore[return-value]
+        merged = [np.concatenate(c, axis=0) for c in chunks]
+        return (merged[0], merged[1], merged[2], merged[3], merged[4], merged[5], merged[6])

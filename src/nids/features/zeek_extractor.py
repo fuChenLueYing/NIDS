@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
@@ -74,31 +75,37 @@ class FlowMetadata:
 
 
 class ZeekStreamExtractor:
-    """与 C++20 `StreamFeatureAggregator` 算法逐位一致的 O(1) 滑动窗与归纳图谱提取器。"""
+    """与 C++20 `StreamFeatureAggregator` 逐位一致的事件时间水位线 + 最小堆滑动窗提取器。"""
 
     def __init__(
         self,
         short_window_sec: float = 2.0,
         conn_window_size: int = 100,
         long_window_sec: float = 10.0,
+        use_external_window_hints: bool = False,
     ) -> None:
         self.short_window_sec = short_window_sec
         self.conn_window_size = conn_window_size
         self.long_window_sec = long_window_sec
+        self.use_external_window_hints = use_external_window_hints
         self.reset()
 
     def reset(self) -> None:
-        """清空全部滑动窗口与归纳主机图谱状态。"""
-        # 2s 短窗
-        self._time_window: deque[tuple[float, str, str, int, str, bool, bool]] = deque()
+        """清空全部滑动窗口与扇出统计状态。"""
+        self._seq_counter = 0
+        self._has_watermark = False
+        self._watermark_ts = 0.0
+
+        # 2s 短窗（最小堆按 (ts, seq) 有序淘汰，兼容乱序到达）
+        self._time_window: list[tuple[float, int, str, str, int, str, bool, bool]] = []
         self._dst_conn: dict[str, int] = defaultdict(int)
         self._dst_syn: dict[str, int] = defaultdict(int)
         self._dst_rej: dict[str, int] = defaultdict(int)
         self._src_conn: dict[str, int] = defaultdict(int)
         self._src_dports: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
 
-        # 10s 无身份归纳主机图谱（源出度与目的入度）
-        self._long_window: deque[tuple[float, str, str]] = deque()
+        # 10s 主机连接扇出度（源出度与目的入度）
+        self._long_window: list[tuple[float, int, str, str]] = []
         self._src_long_dsts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         self._dst_long_srcs: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
@@ -107,10 +114,10 @@ class ZeekStreamExtractor:
         self._recent_host_total: dict[str, int] = defaultdict(int)
         self._recent_host_srv: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
-    def _evict_expired(self, current_ts: float) -> None:
-        cutoff = current_ts - self.short_window_sec
+    def _evict_expired(self, watermark_ts: float) -> None:
+        cutoff = watermark_ts - self.short_window_sec
         while self._time_window and self._time_window[0][0] < cutoff:
-            _, orig_h, resp_h, resp_p, _, is_syn, is_rej = self._time_window.popleft()
+            _, _, orig_h, resp_h, resp_p, _, is_syn, is_rej = heapq.heappop(self._time_window)
             self._dst_conn[resp_h] -= 1
             if is_syn:
                 self._dst_syn[resp_h] -= 1
@@ -130,10 +137,10 @@ class ZeekStreamExtractor:
                 self._src_conn.pop(orig_h, None)
                 self._src_dports.pop(orig_h, None)
 
-    def _evict_expired_long(self, current_ts: float) -> None:
-        cutoff = current_ts - self.long_window_sec
+    def _evict_expired_long(self, watermark_ts: float) -> None:
+        cutoff = watermark_ts - self.long_window_sec
         while self._long_window and self._long_window[0][0] < cutoff:
-            _, orig_h, resp_h = self._long_window.popleft()
+            _, _, orig_h, resp_h = heapq.heappop(self._long_window)
 
             dst_map = self._src_long_dsts.get(orig_h)
             if dst_map is not None:
@@ -152,7 +159,7 @@ class ZeekStreamExtractor:
                     self._dst_long_srcs.pop(resp_h, None)
 
     def extract_record(self, rec: dict[str, Any]) -> tuple[np.ndarray, FlowMetadata]:
-        """解析单条 Zeek JSON 字典并返回 (76 维零碰撞特征向量, 流元数据)。"""
+        """解析单条 Zeek JSON 字典并返回 (76 维特征向量, 流元数据)。"""
         ts = float(rec.get("ts", 0.0) or 0.0)
         uid = _sanitize_meta_str(rec.get("uid", ""), default="", max_len=64)
         orig_h = _sanitize_meta_str(
@@ -170,12 +177,17 @@ class ZeekStreamExtractor:
         ja4 = _sanitize_meta_str(rec.get("ja4", ""), default="", max_len=64)
         ja4s = _sanitize_meta_str(rec.get("ja4s", ""), default="", max_len=64)
 
-        self._evict_expired(ts)
-        self._evict_expired_long(ts)
+        if not self._has_watermark or ts > self._watermark_ts:
+            self._watermark_ts = ts
+            self._has_watermark = True
+        self._evict_expired(self._watermark_ts)
+        self._evict_expired_long(self._watermark_ts)
         is_syn = conn_state in _SYN_ERR_STATES
         is_rej = conn_state in _REJ_ERR_STATES
+        self._seq_counter += 1
+        seq = self._seq_counter
 
-        self._time_window.append((ts, orig_h, resp_h, resp_p, service, is_syn, is_rej))
+        heapq.heappush(self._time_window, (ts, seq, orig_h, resp_h, resp_p, service, is_syn, is_rej))
         self._dst_conn[resp_h] += 1
         if is_syn:
             self._dst_syn[resp_h] += 1
@@ -184,9 +196,22 @@ class ZeekStreamExtractor:
         self._src_conn[orig_h] += 1
         self._src_dports[orig_h][resp_p] += 1
 
-        self._long_window.append((ts, orig_h, resp_h))
+        heapq.heappush(self._long_window, (ts, seq, orig_h, resp_h))
         self._src_long_dsts[orig_h][resp_h] += 1
         self._dst_long_srcs[resp_h][orig_h] += 1
+
+        cur_dst_cnt = self._dst_conn[resp_h]
+        cur_dst_syn = self._dst_syn[resp_h]
+        cur_dst_rej = self._dst_rej[resp_h]
+        cur_src_cnt = self._src_conn[orig_h]
+        cur_src_dports = len(self._src_dports[orig_h])
+        cur_src_out_deg = len(self._src_long_dsts[orig_h])
+        cur_dst_in_deg = len(self._dst_long_srcs[resp_h])
+
+        if ts < self._watermark_ts - self.short_window_sec:
+            self._evict_expired(self._watermark_ts)
+        if ts < self._watermark_ts - self.long_window_sec:
+            self._evict_expired_long(self._watermark_ts)
 
         if len(self._recent_conns) >= self.conn_window_size:
             old_dst, old_srv = self._recent_conns.popleft()
@@ -232,20 +257,22 @@ class ZeekStreamExtractor:
         psh_cnt = sum(1.0 for c in history if c in "Dd")
         urg_cnt = sum(1.0 for c in history if c in "Qq")
 
-        win2s_dst_cnt = float(max(self._dst_conn[resp_h], int(rec.get("win2s_dst_conn_cnt", -1))))
-        win2s_dst_syn = float(max(self._dst_syn[resp_h], int(rec.get("win2s_dst_syn_err_cnt", -1))))
-        win2s_dst_rej = float(max(self._dst_rej[resp_h], int(rec.get("win2s_dst_rej_err_cnt", -1))))
-        win2s_src_cnt = float(max(self._src_conn[orig_h], int(rec.get("win2s_src_conn_cnt", -1))))
-        win2s_src_dports = float(
-            max(len(self._src_dports[orig_h]), int(rec.get("win2s_src_uniq_dport_cnt", -1)))
-        )
-
-        win10s_src_out_deg = float(
-            max(len(self._src_long_dsts[orig_h]), int(rec.get("win10s_src_uniq_dst_cnt", -1)))
-        )
-        win10s_dst_in_deg = float(
-            max(len(self._dst_long_srcs[resp_h]), int(rec.get("win10s_dst_uniq_src_cnt", -1)))
-        )
+        if self.use_external_window_hints:
+            win2s_dst_cnt = float(max(cur_dst_cnt, int(rec.get("win2s_dst_conn_cnt", -1))))
+            win2s_dst_syn = float(max(cur_dst_syn, int(rec.get("win2s_dst_syn_err_cnt", -1))))
+            win2s_dst_rej = float(max(cur_dst_rej, int(rec.get("win2s_dst_rej_err_cnt", -1))))
+            win2s_src_cnt = float(max(cur_src_cnt, int(rec.get("win2s_src_conn_cnt", -1))))
+            win2s_src_dports = float(max(cur_src_dports, int(rec.get("win2s_src_uniq_dport_cnt", -1))))
+            win10s_src_out_deg = float(max(cur_src_out_deg, int(rec.get("win10s_src_uniq_dst_cnt", -1))))
+            win10s_dst_in_deg = float(max(cur_dst_in_deg, int(rec.get("win10s_dst_uniq_src_cnt", -1))))
+        else:
+            win2s_dst_cnt = float(cur_dst_cnt)
+            win2s_dst_syn = float(cur_dst_syn)
+            win2s_dst_rej = float(cur_dst_rej)
+            win2s_src_cnt = float(cur_src_cnt)
+            win2s_src_dports = float(cur_src_dports)
+            win10s_src_out_deg = float(cur_src_out_deg)
+            win10s_dst_in_deg = float(cur_dst_in_deg)
 
         host_tot = self._recent_host_total[resp_h]
         win100_same_srv_rate = (

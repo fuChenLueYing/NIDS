@@ -1,19 +1,22 @@
-"""毫秒级 TreeSHAP 特征归因 + Deep-DFC 原型偏离证据 + MITRE ATT&CK 自动化研判引擎。
+"""告警特征解释模块：TreeSHAP 特征贡献 + Deep-DFC 原型偏离证据 + MITRE ATT&CK 静态映射。
 
 设计原则：
-  - 仅在触发告警或零日拒识的流上按需触发 TreeSHAP（正常放行流 0 归因开销），保证线速吞吐；
-  - 优先采用 `shap.TreeExplainer(lgbm_booster)` 精确多项式时间计算局部特征贡献，
-    自动兼容二分类与多分类（含不连续 active_classes 映射）；
-  - 结合 Deep-DFC 原型偏离 σ 倍数、模糊隶属熵与 MITRE ATT&CK v15+ 映射生成 SOC 一线可读研判结论。
+  - 仅在触发告警或拒识的流上按需执行 TreeSHAP（正常流不执行归因计算）；
+  - 优先使用 `shap.TreeExplainer(lgbm_booster)` 解释 LightGBM 分支输出；
+  - 明确区分依赖缺失 (`missing_dependency`)、初始化异常 (`init_error`) 与计算异常 (`runtime_error`)，
+    发生降级时记录原因与计数并通过 `health_status()` 暴露给 `/api/health`，不在静默中被忽略。
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import numpy as np
 
 from nids.features.schema import CLASS_MITRE_ATTCK
+
+logger = logging.getLogger(__name__)
 
 _ZERODAY_MITRE: dict[str, str] = {
     "tactic_id": "TA0005",
@@ -24,7 +27,7 @@ _ZERODAY_MITRE: dict[str, str] = {
 
 
 class ThreatExplainer:
-    """集成 TreeSHAP、Deep-DFC 几何偏离证据与 MITRE ATT&CK 战术映射的实时研判器。"""
+    """集成 TreeSHAP、Deep-DFC 原型偏离证据与 MITRE ATT&CK 映射的告警解释器。"""
 
     def __init__(
         self,
@@ -39,17 +42,43 @@ class ThreatExplainer:
         self.num_benign_prototypes = int(num_benign_prototypes)
         self._shap_explainer: Any | None = None
 
+        self.shap_status: str = "disabled_no_booster"
+        self.last_fallback_reason: str | None = None
+        self.fallback_count: int = 0
+
         if lgbm_booster is not None:
             try:
                 import shap
+            except ImportError as exc:
+                self.shap_status = "missing_dependency"
+                self.last_fallback_reason = f"missing_dependency: {exc}"
+                logger.warning("TreeSHAP 不可用（缺少 shap 依赖），将回退 FeatureDeviation: %s", exc)
+            else:
+                try:
+                    self._shap_explainer = shap.TreeExplainer(lgbm_booster)
+                    self.shap_status = "ready"
+                except Exception as exc:  # noqa: BLE001
+                    self._shap_explainer = None
+                    self.shap_status = "init_error"
+                    self.last_fallback_reason = f"init_error: {type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "TreeSHAP 初始化失败，将回退 FeatureDeviation: %s: %s",
+                        type(exc).__name__,
+                        exc,
+                    )
 
-                self._shap_explainer = shap.TreeExplainer(lgbm_booster)
-            except Exception:
-                self._shap_explainer = None
+    def health_status(self) -> dict[str, Any]:
+        """返回解释器健康状态与降级观测指标，供 `/api/health` 暴露。"""
+        return {
+            "shap_status": self.shap_status,
+            "shap_ready": self._shap_explainer is not None,
+            "fallback_count": self.fallback_count,
+            "last_fallback_reason": self.last_fallback_reason,
+        }
 
     @staticmethod
     def map_mitre_attck(predicted_class: str) -> dict[str, str]:
-        """根据预测威胁类别返回标准 MITRE ATT&CK 战术与技术编码。"""
+        """根据预测类别返回静态查表的 MITRE ATT&CK 战术与技术参考编号。"""
         if "ZeroDay" in predicted_class or "Abstain" in predicted_class:
             return dict(_ZERODAY_MITRE)
         return dict(CLASS_MITRE_ATTCK.get(predicted_class, _ZERODAY_MITRE))
@@ -65,12 +94,18 @@ class ThreatExplainer:
         nearest_proto_idx: np.ndarray,
         top_k: int = 5,
     ) -> list[dict[str, Any]]:
-        """批量为告警流生成 Top-K 特征归因、原型偏离证据、MITRE 映射与中文摘要。"""
+        """批量为告警流生成 Top-K 特征归因、原型偏离证据、MITRE 映射与可读摘要。"""
         n = len(pred_class_names)
         if n == 0:
             return []
 
-        shap_matrix = self._compute_shap_contributions(x_gbdt_alerts, pred_class_ids)
+        shap_matrix, fallback_reason = self._compute_shap_contributions(
+            x_gbdt_alerts, pred_class_ids
+        )
+        if shap_matrix is None:
+            self.fallback_count += 1
+            if fallback_reason:
+                self.last_fallback_reason = fallback_reason
 
         explanations: list[dict[str, Any]] = []
         for i in range(n):
@@ -81,10 +116,11 @@ class ThreatExplainer:
             if shap_matrix is not None:
                 contrib = shap_matrix[i]
                 method = "TreeSHAP"
+                reason_out = None
             else:
-                # 兜底方案（v1.0 模型或 TreeSHAP 不可用时）：按标准化绝对偏离度排序
                 contrib = x_scaled_alerts[i]
                 method = "FeatureDeviation"
+                reason_out = fallback_reason or self.last_fallback_reason or self.shap_status
 
             order = np.argsort(np.abs(contrib))[::-1][:top_k]
             top_feats: list[dict[str, Any]] = []
@@ -104,9 +140,9 @@ class ThreatExplainer:
             f_ent = float(fuzzy_entropy[i])
             p_idx = int(nearest_proto_idx[i])
             proto_role = (
-                f"正常业务原型 #{p_idx}"
+                f"正常原型 #{p_idx}"
                 if p_idx < self.num_benign_prototypes
-                else f"攻击行为原型 #{p_idx - self.num_benign_prototypes}"
+                else f"攻击原型 #{p_idx - self.num_benign_prototypes}"
             )
 
             top_names_str = ", ".join(
@@ -118,56 +154,60 @@ class ThreatExplainer:
                 f"主驱动特征({method}): {top_names_str}"
             )
 
-            explanations.append(
-                {
-                    "method": method,
-                    "mitre_attck": mitre,
-                    "top_features": top_feats,
-                    "prototype_evidence": {
-                        "deviation_sigma": round(sigma, 3),
-                        "fuzzy_entropy": round(f_ent, 4),
-                        "nearest_prototype": proto_role,
-                    },
-                    "summary": summary,
-                }
-            )
+            exp_entry: dict[str, Any] = {
+                "method": method,
+                "mitre_attck": mitre,
+                "top_features": top_feats,
+                "prototype_evidence": {
+                    "deviation_sigma": round(sigma, 3),
+                    "fuzzy_entropy": round(f_ent, 4),
+                    "nearest_prototype": proto_role,
+                },
+                "summary": summary,
+            }
+            if reason_out is not None:
+                exp_entry["fallback_reason"] = reason_out
+            explanations.append(exp_entry)
         return explanations
 
     def _compute_shap_contributions(
         self,
         x_gbdt: np.ndarray,
         pred_class_ids: np.ndarray,
-    ) -> np.ndarray | None:
-        """提取每条样本针对其预测类别的精确 TreeSHAP 向量 (B, D)。"""
-        if self._shap_explainer is None or len(x_gbdt) == 0:
-            return None
+    ) -> tuple[np.ndarray | None, str | None]:
+        """提取每条样本针对其预测类别的 TreeSHAP 向量 (B, D)，异常时返回明确降级原因。"""
+        if self._shap_explainer is None:
+            return None, self.last_fallback_reason or self.shap_status
+        if len(x_gbdt) == 0:
+            return None, None
         try:
             raw_sv = self._shap_explainer.shap_values(x_gbdt)
-        except Exception:
-            return None
+        except Exception as exc:  # noqa: BLE001
+            reason = f"runtime_error: {type(exc).__name__}: {exc}"
+            self.shap_status = "runtime_error"
+            logger.warning("TreeSHAP 计算异常，已降级为 FeatureDeviation: %s", reason)
+            return None, reason
 
         n, d = x_gbdt.shape
         out = np.zeros((n, d), dtype=np.float32)
 
-        # shap>=0.46 对多分类通常返回 3D ndarray (N, D, C_active)，旧版返回 list[ndarray]
         if isinstance(raw_sv, list):
             n_cls = len(raw_sv)
             for i in range(n):
                 local_c = self._map_to_local_class(int(pred_class_ids[i]), n_cls)
                 out[i] = np.asarray(raw_sv[local_c][i], dtype=np.float32)
-            return out
+            return out, None
 
         arr = np.asarray(raw_sv, dtype=np.float32)
         if arr.ndim == 2:
-            # 二分类 LightGBM：直接返回攻击类对数几率贡献 (N, D)
-            return arr
+            return arr, None
         if arr.ndim == 3:
             n_cls = arr.shape[2]
             for i in range(n):
                 local_c = self._map_to_local_class(int(pred_class_ids[i]), n_cls)
                 out[i] = arr[i, :, local_c]
-            return out
-        return None
+            return out, None
+        return None, f"unexpected_shap_shape: ndim={arr.ndim}"
 
     def _map_to_local_class(self, global_cls_id: int, num_local: int) -> int:
         if global_cls_id in self.active_classes:

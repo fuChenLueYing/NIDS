@@ -16,7 +16,7 @@ import hashlib
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -242,16 +242,20 @@ def run_production_stress_suite(
     ben_abstain_rate = float(np.mean(conf_ben.is_abstained))
     ben_ood_fp_rate = float(np.mean(pred_ben.is_ood_suspect | conf_ben.is_abstained))
 
-    # 3. 防投毒在线 EMA 对称压测（同时报告温和正常漂移接受率与攻击投毒拒绝率）
+    # 3. 在线 EMA 对称压测（同时验证温和正常漂移接受率、攻击投毒拒绝率及更新前后真实推理输出变化）
     ema_stats: dict[str, Any] = {}
     if cascade.neural_branch is not None:
         x_ben_drift = x_ben[:1000].copy()
         for col in (12, 13, 22, 23, 24):
             valid = np.isfinite(x_ben_drift[:, col])
             x_ben_drift[valid, col] *= 1.04
+        probe = x_ben_drift[:128]
+        before_pred = cascade.predict_batch(probe, enable_early_exit=False, enable_ema_adaptation=False)
         res_drift = cascade.predict_batch(
             x_ben_drift, enable_early_exit=False, enable_ema_adaptation=True
         )
+        after_pred = cascade.predict_batch(probe, enable_early_exit=False, enable_ema_adaptation=False)
+        backend_after_ema = cascade.backend
         res_poison = cascade.predict_batch(
             x_att_clean[:1000], enable_early_exit=False, enable_ema_adaptation=True
         )
@@ -273,6 +277,13 @@ def run_production_stress_suite(
             "benign_drift_accept_rate": round(b_acc / max(b_tot, 1), 6),
             "benign_drift_max_anchor_shift": (
                 round(res_drift.ema_report.max_anchor_drift, 5) if res_drift.ema_report else 0.0
+            ),
+            "backend_after_ema": backend_after_ema,
+            "max_prob_delta_after_ema": round(
+                float(np.max(np.abs(after_pred.probs - before_pred.probs))), 6
+            ),
+            "mean_benign_dist_delta_after_ema": round(
+                float(np.mean(np.abs(after_pred.min_benign_dist - before_pred.min_benign_dist))), 6
             ),
             "poison_attack_total": p_tot,
             "poison_attack_accepted": p_acc,
@@ -358,14 +369,13 @@ def run_leave_one_attack_out_zeroday_eval(
     c_unseen = conformal.evaluate(p_unseen.probs, ood_scores=p_unseen.ood_score)
     c_ben = conformal.evaluate(p_ben.probs, ood_scores=p_ben.ood_score)
 
-    # 真实未知攻击被捕获的定义：被直接判为攻击类 或 触发 OOD 几何异常 或 触发 Conformal 拒识
+    # 严格拆分：已知攻击类监督泛化 vs 纯 OOD/Conformal 触发 vs OOD 带来的独立新增捕获率
     caught_attack_cls = float(np.mean(p_unseen.preds != 0))
-    caught_ood_or_abstain = float(np.mean(p_unseen.is_ood_suspect | c_unseen.is_abstained))
-    caught_total = float(
-        np.mean((p_unseen.preds != 0) | p_unseen.is_ood_suspect | c_unseen.is_abstained)
-    )
+    ood_or_conf_mask = p_unseen.is_ood_suspect | c_unseen.is_abstained
+    caught_ood_or_abstain = float(np.mean(ood_or_conf_mask))
+    ood_incremental = float(np.mean((p_unseen.preds == 0) & ood_or_conf_mask))
+    caught_total = float(np.mean((p_unseen.preds != 0) | ood_or_conf_mask))
     y_bin = np.concatenate([np.zeros(len(x_ben)), np.ones(len(x_unseen))])
-    # 开放集异常排序分：融合 1 - P(Benign) 与 OOD 几何分
     score_ood = np.concatenate([p_ben.ood_score, p_unseen.ood_score])
     score_combined = np.concatenate(
         [1.0 - p_ben.probs[:, 0] + 0.1 * p_ben.ood_score, 1.0 - p_unseen.probs[:, 0] + 0.1 * p_unseen.ood_score]
@@ -377,6 +387,7 @@ def run_leave_one_attack_out_zeroday_eval(
         "benign_reference_samples": int(len(x_ben)),
         "caught_as_attack_class_rate": round(caught_attack_cls, 6),
         "caught_by_ood_or_conformal_rate": round(caught_ood_or_abstain, 6),
+        "ood_incremental_caught_rate": round(ood_incremental, 6),
         "zeroday_total_caught_rate": round(caught_total, 6),
         "benign_conformal_abstain_rate": round(float(np.mean(c_ben.is_abstained)), 6),
         "ood_geo_roc_auc": round(float(roc_auc_score(y_bin, score_ood)), 6),
@@ -389,11 +400,32 @@ def build_causal_dataset_bundles(
     data_root: Path,
     cache_dir: Path | None = None,
     seed: int = 42,
+    sampling_mode: Literal["sample", "full"] = "sample",
     ddos_max_chunks: int | None = 12,
-) -> dict[str, DatasetBundle]:
-    """从原始三大数据集目录零落盘流式构建严格因果 76 维 DatasetBundle（支持可选缓存复用）。"""
+) -> tuple[dict[str, DatasetBundle], dict[str, Any]]:
+    """从原始三大数据集目录流式构建 76 维 DatasetBundle（显式记录配额抽样或全量模式配置）。"""
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
+
+    is_full = sampling_mode == "full"
+    ddos_cap_tr = None if is_full else 16000
+    ddos_cap_te = None if is_full else 22857
+    ddos_chunks = None if is_full else ddos_max_chunks
+    ids18_cap = None if is_full else 20000
+
+    sampling_meta: dict[str, Any] = {
+        "mode": sampling_mode,
+        "unsw_nb15": "official_full_split (175,341 / 82,332)",
+        "cicddos2019": {
+            "per_raw_label_cap_train": ddos_cap_tr,
+            "per_raw_label_cap_test": ddos_cap_te,
+            "max_chunks_per_member": ddos_chunks,
+        },
+        "cicids2018": {
+            "per_raw_label_cap": ids18_cap,
+            "zips_scanned": [],
+        },
+    }
 
     # 1. UNSW-NB15 官方分割 (175,341 / 82,332)
     p_unsw = cache_dir / "unsw_nb15_causal.npz" if cache_dir else None
@@ -405,8 +437,8 @@ def build_causal_dataset_bundles(
         if p_unsw is not None:
             save_processed_bundle_npz(b_unsw, p_unsw)
 
-    # 2. CIC-DDoS2019 跨天严格因果流式抽取 (01-12 -> 03-11)
-    p_ddos = cache_dir / "cicddos2019_causal.npz" if cache_dir else None
+    # 2. CIC-DDoS2019 跨天流式抽取 (01-12 -> 03-11)
+    p_ddos = cache_dir / f"cicddos2019_{sampling_mode}.npz" if cache_dir else None
     if p_ddos is not None and p_ddos.exists():
         b_ddos = load_processed_bundle_npz(p_ddos)
     else:
@@ -415,19 +447,19 @@ def build_causal_dataset_bundles(
             x_tr, y_tr, cnt_tr = stream_sample_cic_zip_to_canonical(
                 ddos_dir / "CSV-01-12.zip",
                 label_mapper=map_cicddos_label,
-                per_raw_label_cap=16000,
-                per_member_benign_cap=16000,
-                max_chunks_per_member=ddos_max_chunks,
+                per_raw_label_cap=ddos_cap_tr,
+                per_member_benign_cap=ddos_cap_tr,
+                max_chunks_per_member=ddos_chunks,
                 seed=seed,
-            )  # type: ignore[misc]
+            )
             x_te, y_te, cnt_te = stream_sample_cic_zip_to_canonical(
                 ddos_dir / "CSV-03-11.zip",
                 label_mapper=map_cicddos_label,
-                per_raw_label_cap=22857,
-                per_member_benign_cap=22857,
-                max_chunks_per_member=ddos_max_chunks,
+                per_raw_label_cap=ddos_cap_te,
+                per_member_benign_cap=ddos_cap_te,
+                max_chunks_per_member=ddos_chunks,
                 seed=seed + 1,
-            )  # type: ignore[misc]
+            )
             merged = {f"01-12:{k}": v for k, v in cnt_tr.items()}
             merged.update({f"03-11:{k}": v for k, v in cnt_te.items()})
             b_ddos = DatasetBundle(
@@ -445,22 +477,41 @@ def build_causal_dataset_bundles(
         if p_ddos is not None:
             save_processed_bundle_npz(b_ddos, p_ddos)
 
-    # 3. CSE-CIC-IDS2018 严格因果 + 带 10s Embargo 按时间顺序切分
-    p_18 = cache_dir / "cicids2018_causal.npz" if cache_dir else None
+    # 3. CSE-CIC-IDS2018 遍历全部 zip 归档 + 带 10s 隔离带按时间顺序切分
+    p_18 = cache_dir / f"cicids2018_{sampling_mode}.npz" if cache_dir else None
     if p_18 is not None and p_18.exists():
         b_18 = load_processed_bundle_npz(p_18)
     else:
         ids18_dir = data_root / "CIC-IDS-2018" if (data_root / "CIC-IDS-2018").exists() else data_root / "cicids2018"
         zips = sorted(ids18_dir.glob("*.zip"))
-        res = stream_sample_cic_zip_to_canonical(
-            zips[0],
-            label_mapper=map_cicids2018_label,
-            per_raw_label_cap=20000,
-            per_member_benign_cap=20000,
-            seed=seed,
-            return_metadata=True,
-        )
-        x_all, y_all, cnt_18, ts_all, mem_all = res  # type: ignore[misc]
+        sampling_meta["cicids2018"]["zips_scanned"] = [z.name for z in zips]
+        x_parts: list[np.ndarray] = []
+        y_parts: list[np.ndarray] = []
+        ts_parts: list[np.ndarray] = []
+        mem_parts: list[np.ndarray] = []
+        cnt_18: dict[str, int] = {}
+        mem_offset = 0
+        for z_idx, zpath in enumerate(zips):
+            x_z, y_z, cnt_z, ts_z, mem_z = stream_sample_cic_zip_to_canonical(
+                zpath,
+                label_mapper=map_cicids2018_label,
+                per_raw_label_cap=ids18_cap,
+                per_member_benign_cap=ids18_cap,
+                seed=seed + z_idx,
+                return_metadata=True,
+            )
+            x_parts.append(x_z)
+            y_parts.append(y_z)
+            ts_parts.append(ts_z)
+            mem_parts.append(mem_z + mem_offset)
+            mem_offset = int(mem_z.max()) + mem_offset + 1 if len(mem_z) > 0 else mem_offset + 1
+            for k, v in cnt_z.items():
+                cnt_18[k] = cnt_18.get(k, 0) + v
+
+        x_all = np.vstack(x_parts)
+        y_all = np.concatenate(y_parts)
+        ts_all = np.concatenate(ts_parts)
+        mem_all = np.concatenate(mem_parts)
         x_tr18, x_te18, y_tr18, y_te18 = chronological_purged_split(
             x_all, y_all, ts_all, mem_all, test_ratio=0.25, embargo_sec=10.0
         )
@@ -478,12 +529,15 @@ def build_causal_dataset_bundles(
             save_processed_bundle_npz(b_18, p_18)
 
     b_comb = combine_canonical_bundles([b_unsw, b_ddos, b_18], seed=seed)
-    return {
-        "unsw_nb15": b_unsw,
-        "cicddos2019": b_ddos,
-        "cicids2018": b_18,
-        "combined_3datasets": b_comb,
-    }
+    return (
+        {
+            "unsw_nb15": b_unsw,
+            "cicddos2019": b_ddos,
+            "cicids2018": b_18,
+            "combined_3datasets": b_comb,
+        },
+        sampling_meta,
+    )
 
 
 def _run_same_split_comparison(
@@ -631,12 +685,14 @@ def run_full_benchmark_suite(
     cache_dir: str | Path | None = None,
     run_v1_baseline: bool = True,
     reuse_existing_v2_names: set[str] | None = None,
+    sampling_mode: Literal["sample", "full"] = "sample",
 ) -> dict[str, Any]:
-    """执行完整同源三库基准、延迟微基准、LOAO 真实零日与对抗/EMA 压测并增量落盘 JSON 报告。"""
-    bundles = build_causal_dataset_bundles(
+    """执行同源三库基准、Full/Early-Exit 双路径审计、微基准、LOAO 与对抗/EMA 压测并增量落盘 JSON。"""
+    bundles, sampling_meta = build_causal_dataset_bundles(
         data_root=Path(data_dir),
         cache_dir=Path(cache_dir) if cache_dir else None,
         seed=cfg.project.seed,
+        sampling_mode=sampling_mode,
     )
     ckpt_root = Path(checkpoints_root)
     out_path = Path(output_json)
@@ -644,8 +700,9 @@ def run_full_benchmark_suite(
     reuse_set = reuse_existing_v2_names or set()
 
     results: dict[str, Any] = {
-        "version": "2.0.1",
-        "architecture": "Deep-DFC Hybrid Cascade (Strict Causal + 4-Way Split Conformal)",
+        "version": "2.0.2",
+        "architecture": "Deep-DFC Hybrid Cascade (4-Way Split Conformal + Event-Time Windows)",
+        "sampling_config": sampling_meta,
         "device": str(cfg.project.device),
         "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "experiments": {},

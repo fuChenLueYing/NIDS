@@ -231,9 +231,10 @@ def compute_deep_dfc_training_loss(
     dfc_criterion: DeepDfcLoss,
     model: DeepDfcNeuralBranch,
     tabm_member_weight: float = 0.35,
-    dfc_loss_weight: float = 0.25,
+    dfc_loss_weight: float = 0.12,
+    plr_freq_reg_weight: float = 1e-3,
 ) -> torch.Tensor:
-    """联合优化：主融合分类损失 + TabM 独立成员监督损失（ICLR 2025 关键防坍缩技巧）+ Deep-DFC 双池原型正则。"""
+    """联合优化：主融合分类损失 + TabM 独立成员监督损失 + Deep-DFC 几何正则 + PLR 频率平滑正则。"""
     main_loss = cls_criterion(out["logits"], targets)
 
     # TabM 论文核心：每个集成成员单独计算损失再求均值，确保 K 个成员保持视角多样性
@@ -249,8 +250,16 @@ def compute_deep_dfc_training_loss(
         targets=targets,
         prototypes=model.dfc.prototypes,
         num_benign=model.dfc.num_benign,
+        raw_diag_prec=model.dfc.raw_diag_prec,
     )
-    return main_loss + tabm_member_weight * member_loss + dfc_loss_weight * dfc_loss
+    # 抑制 PLR 高频周期权重在协变量偏移下发生剧烈震荡
+    plr_freq_reg = torch.mean(model.tabm.plr.frequencies * model.tabm.plr.frequencies)
+    return (
+        main_loss
+        + tabm_member_weight * member_loss
+        + dfc_loss_weight * dfc_loss
+        + plr_freq_reg_weight * plr_freq_reg
+    )
 
 
 def export_deep_dfc_to_onnx(

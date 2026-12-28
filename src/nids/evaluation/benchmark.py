@@ -735,7 +735,7 @@ def _run_same_split_comparison(
         },
     }
 
-    # 2. v1.0 (AFCM-MoE) 对比项（eval-only 模式下不重训 v1.0，保留历史参考值并标注来源）
+    # 2. v1.0 (AFCM-MoE) 对比项（跳过 v1.0 或 eval-only 时保留历史参考值并标注来源）
     if run_v1_baseline and not eval_only:
         v1_cfg = cfg.model_copy(deep=True)
         v1_cfg.training.expert_epochs = min(cfg.training.expert_epochs, 18)
@@ -745,7 +745,7 @@ def _run_same_split_comparison(
         )
         entry["afcm_moe_v1_same_split"] = art_v1.eval_report.to_dict()
         entry["train_wall_sec_v1"] = round(art_v1.train_wall_sec, 2)
-    elif eval_only and prior_entry is not None:
+    elif prior_entry is not None:
         if "afcm_moe_v1_same_split" in prior_entry:
             entry["afcm_moe_v1_same_split"] = prior_entry["afcm_moe_v1_same_split"]
             if "train_wall_sec_v1" in prior_entry:
@@ -760,7 +760,7 @@ def _run_same_split_comparison(
                     if prior_sha == sha
                     else "historical_v1_reference_prior_feature_pipeline"
                 )
-        if "leave_one_attack_out_zeroday" in prior_entry:
+        if eval_only and "leave_one_attack_out_zeroday" in prior_entry:
             entry["leave_one_attack_out_zeroday"] = prior_entry["leave_one_attack_out_zeroday"]
 
     if run_stress:
@@ -819,7 +819,7 @@ def run_full_benchmark_suite(
     out_path = Path(output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     prior_experiments: dict[str, Any] = {}
-    if eval_only and out_path.is_file():
+    if (eval_only or not run_v1_baseline) and out_path.is_file():
         try:
             prior_payload = json.loads(out_path.read_text(encoding="utf-8"))
             prior_experiments = dict(prior_payload.get("experiments", {}))
@@ -834,17 +834,22 @@ def run_full_benchmark_suite(
     )
     reuse_set = reuse_existing_v2_names or set()
 
+    eval_mode_str = (
+        "eval_only_reuse_checkpoints"
+        if eval_only
+        else ("v2_retrain_with_historical_v1_ref" if not run_v1_baseline else "full_train_and_eval")
+    )
     results: dict[str, Any] = {
-        "version": "2.0.3",
-        "evaluation_mode": (
-            "eval_only_reuse_checkpoints" if eval_only else "full_train_and_eval"
+        "version": "2.1.0",
+        "evaluation_mode": eval_mode_str,
+        "architecture": (
+            "Deep-DFC Hybrid Cascade v2.1 (Bayes-Restored GBDT + Per-Branch Calibrated Fusion + 4-Way Conformal)"
         ),
-        "architecture": "Deep-DFC Hybrid Cascade (4-Way Split Conformal + Event-Time Windows)",
         "sampling_config": sampling_meta,
         "v1_reference_note": (
-            "v1.0 已暂停进一步维护；eval-only 模式下保留的历史 v1.0 数值仅作参考"
-            "（其中 CIC 系列 v2.0 使用跨块传递的事件时间特征，v1.0 参考值沿用旧特征批处理结果）。"
-            if eval_only
+            "v1.0 已暂停进一步维护；保留的历史 v1.0 数值仅作参考"
+            "（UNSW 测试集 SHA-256 一致；CIC 系列 v2.1 使用跨块传递的事件时间特征，v1.0 参考值沿用旧特征批处理结果）。"
+            if (eval_only or not run_v1_baseline)
             else "同源测试集训练与评估"
         ),
         "device": str(cfg.project.device),

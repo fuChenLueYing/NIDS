@@ -322,7 +322,7 @@ class DeepDfcPrototypeLayer(nn.Module):
 
 
 class DeepDfcLoss(nn.Module):
-    """Deep-DFC 防原型坍缩与双池分离组合正则损失。"""
+    """Deep-DFC 防原型坍缩、双池分离与逐维精度正则损失。"""
 
     def __init__(
         self,
@@ -332,6 +332,7 @@ class DeepDfcLoss(nn.Module):
         balance_weight: float = 0.15,
         sep_weight: float = 0.05,
         min_proto_sep: float = 0.75,
+        prec_reg_weight: float = 0.02,
     ) -> None:
         super().__init__()
         self.margin = float(margin)
@@ -340,6 +341,7 @@ class DeepDfcLoss(nn.Module):
         self.balance_weight = float(balance_weight)
         self.sep_weight = float(sep_weight)
         self.min_proto_sep = float(min_proto_sep)
+        self.prec_reg_weight = float(prec_reg_weight)
 
     def forward(
         self,
@@ -347,6 +349,7 @@ class DeepDfcLoss(nn.Module):
         targets: torch.Tensor,
         prototypes: torch.Tensor,
         num_benign: int,
+        raw_diag_prec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         is_benign = targets == 0
         is_attack = ~is_benign
@@ -389,9 +392,15 @@ class DeepDfcLoss(nn.Module):
         off_diag = p_dists.masked_select(~eye)
         sep_loss = torch.mean(F.relu(self.min_proto_sep - off_diag))
 
+        # 温和 L2 约束逐维精度参数，防止正常原型盆地在跨时段/协变量偏移下收缩过窄
+        prec_reg = (
+            torch.mean(raw_diag_prec * raw_diag_prec) if raw_diag_prec is not None else zero
+        )
+
         return (
             self.pull_weight * pull_loss
             + self.push_weight * push_loss
             + self.balance_weight * balance_loss
             + self.sep_weight * sep_loss
+            + self.prec_reg_weight * prec_reg
         )

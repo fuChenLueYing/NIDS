@@ -2,16 +2,16 @@
   "model_name": "NIDS v2.0 Deep-DFC Hybrid Cascade (Full)",
   "dataset_name": "cicids2018_canonical",
   "num_samples": 82823,
-  "accuracy": 0.879236,
-  "macro_f1": 0.818359,
-  "weighted_f1": 0.878214,
-  "binary_detection_rate": 0.921644,
-  "binary_false_positive_rate": 0.028535,
-  "binary_f1": 0.94189,
-  "binary_roc_auc": 0.985387,
-  "binary_pr_auc": 0.985568,
-  "inference_latency_ms_per_1k": 313.2675,
-  "throughput_flows_per_sec": 3192.16,
+  "accuracy": 0.892844,
+  "macro_f1": 0.824771,
+  "weighted_f1": 0.888035,
+  "binary_detection_rate": 0.906827,
+  "binary_false_positive_rate": 0.016689,
+  "binary_f1": 0.940931,
+  "binary_roc_auc": 0.984919,
+  "binary_pr_auc": 0.984838,
+  "inference_latency_ms_per_1k": 114.9926,
+  "throughput_flows_per_sec": 8696.21,
   "active_classes": [
     "Benign",
     "DoS_DDoS",
@@ -22,81 +22,81 @@
   ],
   "per_class": {
     "Benign": {
-      "precision": 0.9389,
-      "recall": 0.9715,
-      "f1": 0.9549,
+      "precision": 0.929,
+      "recall": 0.9833,
+      "f1": 0.9554,
       "support": 45838
     },
     "DoS_DDoS": {
-      "precision": 0.9896,
-      "recall": 0.7124,
-      "f1": 0.8284,
+      "precision": 0.9796,
+      "recall": 0.7668,
+      "f1": 0.8602,
       "support": 19940
     },
     "Exploits": {
-      "precision": 0.6206,
-      "recall": 0.43,
-      "f1": 0.508,
+      "precision": 0.7039,
+      "recall": 0.3635,
+      "f1": 0.4794,
       "support": 4877
     },
     "BruteForce": {
-      "precision": 0.588,
-      "recall": 0.9821,
-      "f1": 0.7356,
+      "precision": 0.6448,
+      "recall": 0.961,
+      "f1": 0.7718,
       "support": 8212
     },
     "WebAttack": {
-      "precision": 0.9078,
-      "recall": 0.8603,
-      "f1": 0.8834,
+      "precision": 0.9194,
+      "recall": 0.8472,
+      "f1": 0.8818,
       "support": 229
     },
     "Malware_Bot": {
-      "precision": 0.9997,
+      "precision": 1.0,
       "recall": 1.0,
-      "f1": 0.9999,
+      "f1": 1.0,
       "support": 3727
     }
   },
   "confusion_matrix": [
     [
-      44530,
-      5,
-      1282,
+      45073,
+      2,
+      746,
       1,
-      20,
+      16,
       0
     ],
     [
-      84,
-      14205,
+      304,
+      15289,
       0,
-      5651,
-      0,
+      4346,
+      1,
       0
     ],
     [
-      2779,
+      3104,
       0,
-      2097,
+      1773,
       0,
       0,
-      1
+      0
     ],
     [
       3,
-      144,
+      317,
       0,
-      8065,
+      7892,
       0,
       0
     ],
     [
-      32,
+      35,
       0,
       0,
       0,
-      197,
+      194,
       0
     ],
     [

@@ -1,4 +1,4 @@
-# Zeek 与 Docker 部署及接入指南（`v2.0.3`）
+# Zeek 与 Docker 部署及接入指南（`v2.1.0`）
 
 本文档说明如何在 Linux、WSL2 或 Docker 中运行 Zeek 6/7/8 采集脚本，并将 JSONL 日志安全接入 NIDS 检测服务。
 

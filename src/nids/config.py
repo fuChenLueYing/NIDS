@@ -13,7 +13,7 @@ class ProjectConfig(BaseModel):
     """项目基础元数据与设备配置。"""
 
     name: str = "NIDS-Deep-DFC-Hybrid"
-    version: str = "2.0.3"
+    version: str = "2.1.0"
     engine: Literal["deep_dfc_cascade", "afcm_moe"] = "deep_dfc_cascade"
     seed: int = 42
     device: Literal["auto", "cuda", "cpu"] = "auto"
@@ -50,14 +50,20 @@ class DeepDfcCascadeConfig(BaseModel):
     stage0_num_leaves: int = Field(default=31, ge=7)
     stage0_target_recall: float = Field(default=0.996, ge=0.90, le=0.9999)
 
-    # Stage-1 原生 NaN 异构树分支 (LightGBM + CatBoost)
-    lgbm_n_estimators: int = Field(default=400, ge=20)
+    # Stage-1 原生 NaN 异构树分支 (LightGBM + CatBoost，方案 B：训练提权 + 验证同权 + 推理贝叶斯还原)
+    lgbm_n_estimators: int = Field(default=500, ge=20)
     lgbm_num_leaves: int = Field(default=63, ge=7)
+    lgbm_max_depth: int = Field(default=9, ge=-1)
     lgbm_learning_rate: float = Field(default=0.05, gt=0.0, le=0.5)
+    lgbm_min_child_samples: int = Field(default=60, ge=5)
+    lgbm_feature_fraction: float = Field(default=0.72, gt=0.1, le=1.0)
+    lgbm_reg_lambda: float = Field(default=5.0, ge=0.0)
     use_catboost: bool = True
-    catboost_iterations: int = Field(default=450, ge=20)
+    catboost_iterations: int = Field(default=550, ge=20)
     catboost_depth: int = Field(default=6, ge=3, le=10)
     catboost_learning_rate: float = Field(default=0.07, gt=0.0, le=0.5)
+    catboost_l2_leaf_reg: float = Field(default=6.0, ge=0.0)
+    gbdt_apply_bayes_deweighting: bool = True
 
     # Stage-1 深度分支 (PLR-TabM + Selective-SSM + Deep-DFC 双池模糊原型)
     tabm_hidden_dim: int = Field(default=192, ge=32)
@@ -67,16 +73,16 @@ class DeepDfcCascadeConfig(BaseModel):
     ssm_d_model: int = Field(default=64, ge=16)
     ssm_d_state: int = Field(default=16, ge=4)
     metric_dim: int = Field(default=64, ge=16)
-    num_benign_prototypes: int = Field(default=6, ge=2, le=32)
+    num_benign_prototypes: int = Field(default=8, ge=2, le=32)
     num_attack_prototypes: int = Field(default=12, ge=2, le=64)
     dropout: float = Field(default=0.15, ge=0.0, lt=0.7)
 
     # Deep-DFC 联合训练超参
-    deep_epochs: int = Field(default=28, ge=1)
+    deep_epochs: int = Field(default=32, ge=1)
     deep_batch_size: int = Field(default=1024, ge=16)
     deep_learning_rate: float = Field(default=1.5e-3, gt=0.0)
     tabm_member_loss_weight: float = Field(default=0.35, ge=0.0)
-    dfc_loss_weight: float = Field(default=0.25, ge=0.0)
+    dfc_loss_weight: float = Field(default=0.12, ge=0.0)
 
     # Split Conformal 零日安全拒识与防投毒在线 EMA
     conformal_alpha: float = Field(default=0.05, gt=0.001, lt=0.5)
@@ -108,7 +114,7 @@ class TrainingConfig(BaseModel):
     weight_decay: float = Field(default=1e-4, ge=0.0)
     focal_gamma: float = Field(default=2.0, ge=0.0)
     label_smoothing: float = Field(default=0.03, ge=0.0, lt=0.5)
-    early_stopping_patience: int = Field(default=6, ge=1)
+    early_stopping_patience: int = Field(default=7, ge=1)
     use_amp: bool = True
     val_split: float = Field(default=0.15, gt=0.0, lt=0.5)
 

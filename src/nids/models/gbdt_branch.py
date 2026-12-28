@@ -19,34 +19,43 @@ from typing import Any
 
 import lightgbm as lgb
 import numpy as np
-from catboost import CatBoostClassifier
+from catboost import CatBoostClassifier, Pool
+
+
+def compute_class_weight_map(
+    y: np.ndarray,
+    active_classes: list[int],
+    power: float = 0.25,
+    max_weight: float = 2.5,
+) -> dict[int, float]:
+    """计算各类训练样本权重映射（供方案 B：训练提权 + 验证集同权早停 + 推理精确贝叶斯还原）。"""
+    counts = {c: int(np.sum(y == c)) for c in active_classes}
+    if not counts:
+        return {}
+    ref_cnt = float(max(counts.get(0, 0), int(np.median(list(counts.values()))), 1))
+    weight_map: dict[int, float] = {}
+    for c, cnt in counts.items():
+        if cnt <= 0 or c == 0:
+            weight_map[c] = 1.0
+        else:
+            ratio = ref_cnt / float(cnt)
+            weight_map[c] = float(np.clip(np.power(max(ratio, 1.0), power), 1.0, max_weight))
+    return weight_map
 
 
 def _compute_balanced_sample_weights(
     y: np.ndarray,
     active_classes: list[int],
-    max_weight: float = 3.0,
+    max_weight: float = 2.5,
+    power: float = 0.25,
 ) -> np.ndarray:
-    """保先验温和类别平衡权重：严格保证正常类 (Benign=0) 权重 >= 1.0，仅对稀缺攻击温和提权。
-
-    避免传统反频率加权把大类正常流量权重压低到 < 1.0 造成后验概率失真与生产高误报 (FPR)。
-    """
-    n = len(y)
-    weights = np.ones(n, dtype=np.float32)
-    counts = {c: int(np.sum(y == c)) for c in active_classes}
-    if not counts:
-        return weights
-    ref_cnt = float(max(counts.get(0, 0), int(np.median(list(counts.values()))), 1))
-    for c, cnt in counts.items():
-        if cnt <= 0:
-            continue
-        if c == 0:
-            weights[y == c] = 1.0
-        else:
-            # 温和四次方根平衡：稀缺攻击获得 1.2x~3.0x 关注，但绝不破坏正常/攻击先验边界
-            ratio = ref_cnt / float(cnt)
-            w = float(np.clip(np.power(max(ratio, 1.0), 0.28), 1.0, max_weight))
-            weights[y == c] = w
+    """生成逐样本训练权重数组（搭配推理端 -log(w_c) 贝叶斯还原消除先验偏移）。"""
+    weight_map = compute_class_weight_map(
+        y, active_classes, power=power, max_weight=max_weight
+    )
+    weights = np.ones(len(y), dtype=np.float32)
+    for c, w in weight_map.items():
+        weights[y == c] = w
     return weights
 
 
@@ -181,33 +190,53 @@ class Stage0FastGate:
 
 @dataclass
 class GbdtHyperConfig:
-    """Stage-1 LightGBM + CatBoost 原生 NaN 异构树分支超参数。"""
+    """Stage-1 LightGBM + CatBoost 原生 NaN 异构树分支超参数（含抗跨日过拟合正则与方案 B 贝叶斯还原）。"""
 
-    lgbm_n_estimators: int = 400
+    lgbm_n_estimators: int = 500
     lgbm_num_leaves: int = 63
+    lgbm_max_depth: int = 9
     lgbm_learning_rate: float = 0.05
-    lgbm_min_child_samples: int = 25
+    lgbm_min_child_samples: int = 60
+    lgbm_feature_fraction: float = 0.72
+    lgbm_reg_alpha: float = 0.5
+    lgbm_reg_lambda: float = 5.0
     use_catboost: bool = True
-    catboost_iterations: int = 400
+    catboost_iterations: int = 550
     catboost_depth: int = 6
-    catboost_learning_rate: float = 0.08
-    catboost_task_type: str = "AUTO"  # AUTO: 大样本 CUDA 自动 GPU 加速（~10x 提速），小样本或无 GPU 自动 CPU
-    early_stopping_rounds: int = 35
+    catboost_learning_rate: float = 0.07
+    catboost_l2_leaf_reg: float = 6.0
+    catboost_task_type: str = "AUTO"  # AUTO: 大样本 CUDA 自动 GPU 加速，小样本或无 GPU 自动 CPU
+    early_stopping_rounds: int = 40
+    apply_bayes_deweighting: bool = True
     seed: int = 42
 
 
 class GbdtEnsembleBranch:
-    """原生 NaN 多分类双树集成（LightGBM 叶子生长树 + CatBoost 对称树）。"""
+    """原生 NaN 多分类双树集成（LightGBM + CatBoost，训练提权 + 验证同权早停 + 推理精确贝叶斯还原）。"""
 
     def __init__(self, num_classes: int, cfg: GbdtHyperConfig | None = None) -> None:
         self.num_classes = int(num_classes)
         self.cfg = cfg or GbdtHyperConfig()
         self.active_classes_: list[int] = []
+        self.class_weights_: dict[int, float] = {}
+        self.apply_bayes_deweighting_: bool = bool(self.cfg.apply_bayes_deweighting)
         self.lgbm_booster: lgb.Booster | None = None
         self.catboost_model: CatBoostClassifier | None = None
 
+    def _apply_bayes_prior_restore(self, probs: np.ndarray) -> np.ndarray:
+        """方案 B 推理端精确贝叶斯先验还原：P(c|x) ∝ P_weighted(c|x) / w_c（等价于对数几率减 log w_c）。"""
+        if not self.apply_bayes_deweighting_ or not self.class_weights_:
+            return probs
+        inv_w = np.ones(self.num_classes, dtype=np.float64)
+        for cls_id, w in self.class_weights_.items():
+            if 0 <= cls_id < self.num_classes and w > 0.0:
+                inv_w[cls_id] = 1.0 / float(w)
+        restored = probs.astype(np.float64, copy=False) * inv_w[None, :]
+        row_sum = np.maximum(restored.sum(axis=1, keepdims=True), 1e-12)
+        return (restored / row_sum).astype(np.float32, copy=False)
+
     def _expand_probs(self, local_probs: np.ndarray) -> np.ndarray:
-        """将局部连续类别概率矩阵无损映射回全局 `num_classes` 规范概率空间。"""
+        """将局部连续类别概率矩阵无损映射回全局 `num_classes` 规范概率空间，并按需执行贝叶斯先验还原。"""
         n = local_probs.shape[0]
         full = np.zeros((n, self.num_classes), dtype=np.float32)
         if len(self.active_classes_) == 1:
@@ -217,11 +246,12 @@ class GbdtEnsembleBranch:
             p1 = np.clip(local_probs.reshape(-1), 0.0, 1.0)
             full[:, self.active_classes_[0]] = 1.0 - p1
             full[:, self.active_classes_[1]] = p1
-            return full
+            return self._apply_bayes_prior_restore(full)
         for local_idx, global_cls in enumerate(self.active_classes_):
             full[:, global_cls] = local_probs[:, local_idx]
         row_sum = np.maximum(full.sum(axis=1, keepdims=True), 1e-8)
-        return (full / row_sum).astype(np.float32, copy=False)
+        full = (full / row_sum).astype(np.float32, copy=False)
+        return self._apply_bayes_prior_restore(full)
 
     def fit(
         self,
@@ -231,34 +261,47 @@ class GbdtEnsembleBranch:
         y_val: np.ndarray,
         num_threads: int = -1,
     ) -> GbdtEnsembleBranch:
-        """在原生 NaN 矩阵上训练 LightGBM 与 CatBoost 多分类器。"""
+        """在原生 NaN 矩阵上训练 LightGBM 与 CatBoost（方案 B：训练/验证同权早停 + 推理精确贝叶斯还原）。"""
         present = sorted(int(c) for c in np.unique(y_train))
         self.active_classes_ = present
         cls_to_local = {c: i for i, c in enumerate(present)}
         n_active = len(present)
 
         y_tr_local = np.array([cls_to_local[int(c)] for c in y_train], dtype=np.int32)
-        # 过滤验证集中极端情况下可能未在训练集出现的标签（极少发生，做防御保护）
+        # 过滤验证集中极端情况下可能未在训练集出现的标签（做防御保护）
         val_valid_mask = np.isin(y_val, present)
         x_va_use = x_val[val_valid_mask]
-        y_va_use = np.array([cls_to_local[int(c)] for c in y_val[val_valid_mask]], dtype=np.int32)
+        y_va_raw = y_val[val_valid_mask]
+        y_va_use = np.array([cls_to_local[int(c)] for c in y_va_raw], dtype=np.int32)
 
-        sample_w_tr = _compute_balanced_sample_weights(y_train, present)
+        # 方案 B：记录精确每类权重，训练集与验证集使用完全一致的样本权重以消除早停错配
+        self.class_weights_ = compute_class_weight_map(y_train, present)
+        self.apply_bayes_deweighting_ = bool(self.cfg.apply_bayes_deweighting)
+        sample_w_tr = np.array(
+            [self.class_weights_[int(c)] for c in y_train], dtype=np.float32
+        )
+        sample_w_va = (
+            np.array([self.class_weights_[int(c)] for c in y_va_raw], dtype=np.float32)
+            if len(y_va_raw) > 0
+            else np.empty(0, dtype=np.float32)
+        )
 
-        # 1. 训练 LightGBM（原生 NaN 分支 + 精确直方图分箱）
+        # 1. 训练 LightGBM（原生 NaN 分支 + 抗跨日过拟合正则 + 验证集同权早停）
         is_binary = n_active == 2
+        eff_min_child = min(self.cfg.lgbm_min_child_samples, max(10, len(x_train) // 25))
         lgb_params: dict[str, Any] = {
             "objective": "binary" if is_binary else "multiclass",
             "metric": "binary_logloss" if is_binary else "multi_logloss",
             "boosting_type": "gbdt",
             "num_leaves": self.cfg.lgbm_num_leaves,
+            "max_depth": self.cfg.lgbm_max_depth,
             "learning_rate": self.cfg.lgbm_learning_rate,
-            "feature_fraction": 0.80,
-            "bagging_fraction": 0.85,
+            "feature_fraction": self.cfg.lgbm_feature_fraction,
+            "bagging_fraction": 0.80,
             "bagging_freq": 1,
-            "min_child_samples": self.cfg.lgbm_min_child_samples,
-            "reg_alpha": 0.5,
-            "reg_lambda": 2.0,
+            "min_child_samples": eff_min_child,
+            "reg_alpha": self.cfg.lgbm_reg_alpha,
+            "reg_lambda": self.cfg.lgbm_reg_lambda,
             "verbose": -1,
             "n_jobs": num_threads,
             "seed": self.cfg.seed,
@@ -271,7 +314,13 @@ class GbdtEnsembleBranch:
         valid_sets: list[lgb.Dataset] = []
         callbacks: list[Any] = []
         if len(y_va_use) > 0:
-            dval = lgb.Dataset(x_va_use, label=y_va_use, reference=dtrain, free_raw_data=False)
+            dval = lgb.Dataset(
+                x_va_use,
+                label=y_va_use,
+                weight=sample_w_va,
+                reference=dtrain,
+                free_raw_data=False,
+            )
             valid_sets = [dval]
             callbacks = [
                 lgb.early_stopping(stopping_rounds=self.cfg.early_stopping_rounds, verbose=False)
@@ -285,7 +334,7 @@ class GbdtEnsembleBranch:
             callbacks=callbacks if callbacks else None,
         )
 
-        # 2. 训练 CatBoost（对称 Oblivious Trees 天然正则 + 原生 NaN 路由 + CUDA GPU 自动加速）
+        # 2. 训练 CatBoost（对称树天然正则 + 验证集同权 Pool 早停 + CUDA GPU 自动加速）
         if self.cfg.use_catboost and n_active >= 2:
             cb_loss = "Logloss" if is_binary else "MultiClass"
             use_gpu = False
@@ -305,7 +354,7 @@ class GbdtEnsembleBranch:
                 "iterations": self.cfg.catboost_iterations,
                 "depth": self.cfg.catboost_depth,
                 "learning_rate": self.cfg.catboost_learning_rate,
-                "l2_leaf_reg": 4.0,
+                "l2_leaf_reg": self.cfg.catboost_l2_leaf_reg,
                 "random_seed": self.cfg.seed,
                 "verbose": False,
                 "allow_writing_files": False,
@@ -315,24 +364,31 @@ class GbdtEnsembleBranch:
                 cb_kwargs["task_type"] = "GPU"
             else:
                 cb_kwargs["thread_count"] = num_threads
+
+            train_pool = Pool(x_train, label=y_tr_local, weight=sample_w_tr)
+            val_pool = (
+                Pool(x_va_use, label=y_va_use, weight=sample_w_va)
+                if len(y_va_use) > 0 and len(np.unique(y_va_use)) == n_active
+                else None
+            )
             try:
                 cb = CatBoostClassifier(**cb_kwargs)
-                fit_kwargs: dict[str, Any] = {"sample_weight": sample_w_tr}
-                if len(y_va_use) > 0 and len(np.unique(y_va_use)) == n_active:
-                    fit_kwargs["eval_set"] = (x_va_use, y_va_use)
+                fit_kwargs: dict[str, Any] = {}
+                if val_pool is not None:
+                    fit_kwargs["eval_set"] = val_pool
                     fit_kwargs["early_stopping_rounds"] = self.cfg.early_stopping_rounds
-                cb.fit(x_train, y_tr_local, **fit_kwargs)
+                cb.fit(train_pool, **fit_kwargs)
                 self.catboost_model = cb
             except Exception:
                 # 若 GPU 显存受限或环境异常，自动回退多核 CPU 训练确保绝对稳健
                 cb_kwargs.pop("task_type", None)
                 cb_kwargs["thread_count"] = num_threads
                 cb = CatBoostClassifier(**cb_kwargs)
-                fit_kwargs = {"sample_weight": sample_w_tr}
-                if len(y_va_use) > 0 and len(np.unique(y_va_use)) == n_active:
-                    fit_kwargs["eval_set"] = (x_va_use, y_va_use)
+                fit_kwargs = {}
+                if val_pool is not None:
+                    fit_kwargs["eval_set"] = val_pool
                     fit_kwargs["early_stopping_rounds"] = self.cfg.early_stopping_rounds
-                cb.fit(x_train, y_tr_local, **fit_kwargs)
+                cb.fit(train_pool, **fit_kwargs)
                 self.catboost_model = cb
 
         return self
@@ -368,6 +424,8 @@ class GbdtEnsembleBranch:
             "num_classes": self.num_classes,
             "active_classes": self.active_classes_,
             "has_catboost": has_catboost,
+            "apply_bayes_deweighting": self.apply_bayes_deweighting_,
+            "class_weights": {str(c): float(w) for c, w in self.class_weights_.items()},
         }
         (out_dir / "gbdt_meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -379,6 +437,12 @@ class GbdtEnsembleBranch:
         meta = json.loads((in_dir / "gbdt_meta.json").read_text(encoding="utf-8"))
         branch = cls(num_classes=int(meta["num_classes"]))
         branch.active_classes_ = [int(c) for c in meta["active_classes"]]
+        raw_cw = meta.get("class_weights", {})
+        branch.class_weights_ = {int(k): float(v) for k, v in raw_cw.items()}
+        # 向下兼容旧版检查点：未记录 class_weights 时默认关闭去权，避免改变历史权重行为
+        branch.apply_bayes_deweighting_ = bool(
+            meta.get("apply_bayes_deweighting", bool(branch.class_weights_))
+        )
         branch.lgbm_booster = lgb.Booster(model_file=str(in_dir / "lgbm_multiclass.txt"))
         cb_path = in_dir / "catboost_multiclass.cbm"
         if bool(meta.get("has_catboost", False)) and cb_path.exists():

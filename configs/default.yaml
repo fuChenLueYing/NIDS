@@ -1,5 +1,5 @@
 # =============================================================================
-# NIDS v2.0 默认配置文件 (2.0.3)
+# NIDS v2.1 默认配置文件 (2.1.0)
 # 流程: Zeek 日志提取 -> C++20/Python 76 维特征聚合 -> Stage-0 快速筛选 ->
 #       LightGBM/CatBoost 与深度分支 (PLR-TabM + SSM + Deep-DFC 原型层) 融合 ->
 #       Split Conformal 拒识 + TreeSHAP 归因 + ADWIN/PSI 漂移监测
@@ -7,7 +7,7 @@
 
 project:
   name: "NIDS-Deep-DFC-Hybrid"
-  version: "2.0.3"
+  version: "2.1.0"
   engine: "deep_dfc_cascade" # deep_dfc_cascade (v2.0) | afcm_moe (v1.0)
   seed: 42
   device: "auto" # auto | cuda | cpu
@@ -26,14 +26,20 @@ v2:
   stage0_num_leaves: 31
   stage0_target_recall: 0.996
 
-  # Stage-1A 梯度提升树分支 (LightGBM + CatBoost，原生处理 NaN)
-  lgbm_n_estimators: 450
+  # Stage-1A 梯度提升树分支 (LightGBM + CatBoost，原生 NaN + 方案 B 贝叶斯还原 + 抗跨日正则)
+  lgbm_n_estimators: 500
   lgbm_num_leaves: 63
+  lgbm_max_depth: 9
   lgbm_learning_rate: 0.05
+  lgbm_min_child_samples: 60
+  lgbm_feature_fraction: 0.72
+  lgbm_reg_lambda: 5.0
   use_catboost: true
-  catboost_iterations: 500
+  catboost_iterations: 550
   catboost_depth: 6
   catboost_learning_rate: 0.07
+  catboost_l2_leaf_reg: 6.0
+  gbdt_apply_bayes_deweighting: true
 
   # Stage-1B 深度分支 (PLR-TabM + 7 组双向状态空间模块 + Deep-DFC Student-t 原型层)
   tabm_hidden_dim: 192
@@ -43,16 +49,16 @@ v2:
   ssm_d_model: 64
   ssm_d_state: 16
   metric_dim: 64
-  num_benign_prototypes: 6
+  num_benign_prototypes: 8
   num_attack_prototypes: 12
   dropout: 0.15
 
   # 深度分支训练超参
-  deep_epochs: 28
+  deep_epochs: 32
   deep_batch_size: 1024
   deep_learning_rate: 1.5e-3
   tabm_member_loss_weight: 0.35
-  dfc_loss_weight: 0.25
+  dfc_loss_weight: 0.12
 
   # Split Conformal 拒识参数与默认关闭的在线 EMA 原型微调参数
   conformal_alpha: 0.05
@@ -89,7 +95,7 @@ training:
   weight_decay: 1.0e-4
   focal_gamma: 2.0
   label_smoothing: 0.03
-  early_stopping_patience: 6
+  early_stopping_patience: 7
   use_amp: true
   val_split: 0.15
 

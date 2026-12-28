@@ -150,7 +150,7 @@ class AfcmMoeModel(nn.Module):
 
         meta = {
             "engine_version": "1.0",
-            "version": "2.0.3",
+            "version": "2.1.0",
             "arch_config": self.arch_config,
             "class_names": class_names,
             "feature_names": feature_names,

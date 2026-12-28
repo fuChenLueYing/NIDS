@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from scipy.optimize import minimize
+from scipy.optimize import minimize, minimize_scalar
 
 from nids.features.preprocessor import FlowFeaturePreprocessor
 from nids.features.schema import CANONICAL_CLASSES
@@ -46,15 +46,50 @@ def _softmax_np(logits: np.ndarray) -> np.ndarray:
     return (ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-12)).astype(np.float32)
 
 
+def _temp_scale_probs(probs: np.ndarray, temp: float) -> np.ndarray:
+    """对单分支概率执行温度缩放（严格保持非活跃类的精确 0 概率，避免极小值泄漏）。"""
+    p = np.asarray(probs, dtype=np.float64)
+    if abs(temp - 1.0) <= 1e-6:
+        row_s = np.maximum(p.sum(axis=1, keepdims=True), 1e-12)
+        return (p / row_s).astype(np.float32)
+    pos = p > 0.0
+    logits = np.where(pos, np.log(np.clip(p, 1e-7, 1.0)) / max(temp, 1e-4), -1e9)
+    shifted = logits - np.max(logits, axis=1, keepdims=True)
+    ex = np.where(pos, np.exp(shifted), 0.0)
+    return (ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-12)).astype(np.float32)
+
+
+def _fit_branch_temperature(probs: np.ndarray, y_idx: np.ndarray) -> float:
+    """在验证集上为单个模型分支独立拟合最优 NLL 温度系数（对齐 GBDT 与深度分支量纲）。"""
+    p = np.asarray(probs, dtype=np.float64)
+    pos = p > 0.0
+    raw_lp = np.where(pos, np.log(np.clip(p, 1e-7, 1.0)), -1e9)
+    row_idx = np.arange(len(y_idx))
+
+    def _nll(t: float) -> float:
+        scaled = np.where(pos, raw_lp / t, -1e9)
+        shifted = scaled - np.max(scaled, axis=1, keepdims=True)
+        ex = np.where(pos, np.exp(shifted), 0.0)
+        log_z = np.log(np.maximum(np.sum(ex, axis=1), 1e-12))
+        return float(-np.mean(shifted[row_idx, y_idx] - log_z))
+
+    res = minimize_scalar(_nll, bounds=(0.10, 6.0), method="bounded")
+    return float(np.clip(res.x, 0.10, 6.0))
+
+
 @dataclass
 class CalibratedMetaFusion:
-    """验证集优化的异构多分支 Log-Linear 温度校准融合器（零 pickle 纯 NumPy / JSON）。"""
+    """逐分支独立温度校准 + 校准概率凸组合融合器（兼容历史 log_linear 检查点，零 pickle）。"""
 
-    w_lgbm: float = 0.45
+    w_lgbm: float = 0.40
     w_catboost: float = 0.25
-    w_deep_dfc: float = 0.30
+    w_deep_dfc: float = 0.35
+    t_lgbm: float = 1.0
+    t_catboost: float = 1.0
+    t_deep_dfc: float = 1.0
     temperature: float = 1.0
     benign_logit_bias: float = 0.0
+    fusion_mode: str = "calibrated_linear_prob"
     ood_dist_mean: float = 0.5
     ood_dist_std: float = 0.5
     ood_ent_mean: float = 0.3
@@ -74,58 +109,66 @@ class CalibratedMetaFusion:
         input_exceedance: np.ndarray | None = None,
         ood_percentile: float = 99.0,
     ) -> CalibratedMetaFusion:
-        """在独立验证集上最小化负对数似然 (NLL)，同步标定分支权重、温度系数与 OOD 基线。"""
+        """在独立验证集上先为各分支独立标定温度，再优化校准概率混合权重与 OOD 基线。"""
         has_cb = p_catboost is not None
-        lp_l = _safe_log_probs(p_lgbm)
-        lp_d = _safe_log_probs(p_deep_dfc)
-        lp_c = _safe_log_probs(p_catboost) if has_cb and p_catboost is not None else np.zeros_like(lp_l)
-
         n = len(y_val)
         y_idx = y_val.astype(np.int64)
         row_idx = np.arange(n)
 
+        # 1. 逐分支独立温度缩放：消除无平滑 GBDT 与 Focal/Label-Smoothed Deep-DFC 的概率跨度失衡
+        self.t_lgbm = _fit_branch_temperature(p_lgbm, y_idx)
+        self.t_deep_dfc = _fit_branch_temperature(p_deep_dfc, y_idx)
+        self.t_catboost = (
+            _fit_branch_temperature(p_catboost, y_idx)
+            if has_cb and p_catboost is not None
+            else 1.0
+        )
+
+        pc_l = _temp_scale_probs(p_lgbm, self.t_lgbm).astype(np.float64)
+        pc_d = _temp_scale_probs(p_deep_dfc, self.t_deep_dfc).astype(np.float64)
+        pc_c = (
+            _temp_scale_probs(p_catboost, self.t_catboost).astype(np.float64)
+            if has_cb and p_catboost is not None
+            else np.zeros_like(pc_l)
+        )
+
+        # 2. 在对齐量纲后的概率空间优化凸组合权重（贝叶斯模型平均，抗单分支分布偏移硬否决）
+        prior_w = np.array([0.35, 0.30, 0.35] if has_cb else [0.50, 0.0, 0.50], dtype=np.float64)
+
         def objective(params: np.ndarray) -> float:
             if has_cb:
                 raw_w = params[:3]
-                log_t = float(params[3])
             else:
                 raw_w = np.array([params[0], -20.0, params[1]], dtype=np.float64)
-                log_t = float(params[2])
             w = np.exp(raw_w - np.max(raw_w))
             w = w / np.sum(w)
-            temp = float(np.clip(np.exp(log_t), 0.25, 4.0))
 
-            fused_logits = (w[0] * lp_l + w[1] * lp_c + w[2] * lp_d) / temp
-            shifted = fused_logits - np.max(fused_logits, axis=1, keepdims=True)
-            log_z = np.log(np.sum(np.exp(shifted), axis=1))
-            nll = -np.mean(shifted[row_idx, y_idx] - log_z)
-            # 轻微熵正则防止单一分支权重完全塌缩为 0，保持异构双范式鲁棒性
-            reg = 0.015 * float(np.sum((w - np.array([0.4, 0.3, 0.3] if has_cb else [0.55, 0.0, 0.45])) ** 2))
-            return float(nll + reg)
+            p_mix = w[0] * pc_l + w[1] * pc_c + w[2] * pc_d
+            nll = -float(np.mean(np.log(np.clip(p_mix[row_idx, y_idx], 1e-7, 1.0))))
+            reg = 0.008 * float(np.sum((w - prior_w) ** 2))
+            return nll + reg
 
-        init = np.array([0.3, 0.0, 0.1, 0.0], dtype=np.float64) if has_cb else np.array([0.2, 0.0, 0.0], dtype=np.float64)
+        init = np.zeros(3, dtype=np.float64) if has_cb else np.zeros(2, dtype=np.float64)
         res = minimize(objective, init, method="Nelder-Mead", options={"maxiter": 300})
         best = res.x
-        if has_cb:
-            raw_w = best[:3]
-            temp = float(np.clip(np.exp(best[3]), 0.25, 4.0))
-        else:
-            raw_w = np.array([best[0], -20.0, best[1]], dtype=np.float64)
-            temp = float(np.clip(np.exp(best[2]), 0.25, 4.0))
+        raw_w = best[:3] if has_cb else np.array([best[0], -20.0, best[1]], dtype=np.float64)
         w = np.exp(raw_w - np.max(raw_w))
         w = w / np.sum(w)
 
-        # 保障深度分支 (Deep-DFC) 与树分支均保持有效参与，维持对抗逃逸与零日互补优势
         if has_cb:
             self.w_lgbm, self.w_catboost, self.w_deep_dfc = float(w[0]), float(w[1]), float(w[2])
         else:
             self.w_lgbm, self.w_catboost, self.w_deep_dfc = float(w[0]), 0.0, float(w[2])
-            s = self.w_lgbm + self.w_deep_dfc
+            s = max(self.w_lgbm + self.w_deep_dfc, 1e-8)
             self.w_lgbm /= s
             self.w_deep_dfc /= s
-        self.temperature = temp
 
-        # 在验证集正常流上标定 Deep-DFC 几何 + 输入越界联合 OOD 基线
+        # 3. 混合后再拟合温和后置温度（一般接近 1.0），保持概率精确校准
+        p_mix_val = self.w_lgbm * pc_l + self.w_catboost * pc_c + self.w_deep_dfc * pc_d
+        self.temperature = float(np.clip(_fit_branch_temperature(p_mix_val, y_idx), 0.5, 2.5))
+        self.fusion_mode = "calibrated_linear_prob"
+
+        # 4. 在验证集正常流上标定 Deep-DFC 几何 + 输入越界联合 OOD 基线
         if min_benign_dist is not None and fuzzy_entropy is not None:
             benign_mask = y_idx == 0
             d_ref = min_benign_dist[benign_mask] if np.any(benign_mask) else min_benign_dist
@@ -154,6 +197,31 @@ class CalibratedMetaFusion:
         p_deep_dfc: np.ndarray,
     ) -> np.ndarray:
         """输出校准后的最终多分类概率矩阵 (B, K)。"""
+        if self.fusion_mode == "calibrated_linear_prob":
+            pc_l = _temp_scale_probs(p_lgbm, self.t_lgbm).astype(np.float64)
+            pc_d = _temp_scale_probs(p_deep_dfc, self.t_deep_dfc).astype(np.float64)
+            if p_catboost is not None and self.w_catboost > 0.0:
+                pc_c = _temp_scale_probs(p_catboost, self.t_catboost).astype(np.float64)
+                p_mix = self.w_lgbm * pc_l + self.w_catboost * pc_c + self.w_deep_dfc * pc_d
+            else:
+                s = max(self.w_lgbm + self.w_deep_dfc, 1e-6)
+                p_mix = (self.w_lgbm / s) * pc_l + (self.w_deep_dfc / s) * pc_d
+
+            if abs(self.temperature - 1.0) <= 1e-4 and self.benign_logit_bias == 0.0:
+                row_s = np.maximum(p_mix.sum(axis=1, keepdims=True), 1e-12)
+                return (p_mix / row_s).astype(np.float32)
+
+            pos = p_mix > 0.0
+            logits = np.where(
+                pos, np.log(np.clip(p_mix, 1e-7, 1.0)) / max(self.temperature, 1e-4), -1e9
+            )
+            if self.benign_logit_bias != 0.0:
+                logits[:, 0] += self.benign_logit_bias
+            shifted = logits - np.max(logits, axis=1, keepdims=True)
+            ex = np.where(pos, np.exp(shifted), 0.0)
+            return (ex / np.maximum(np.sum(ex, axis=1, keepdims=True), 1e-12)).astype(np.float32)
+
+        # 兼容历史 v2.0.x log_linear 检查点
         lp_l = _safe_log_probs(p_lgbm)
         lp_d = _safe_log_probs(p_deep_dfc)
         if p_catboost is not None and self.w_catboost > 0.0:
@@ -186,13 +254,17 @@ class CalibratedMetaFusion:
             return (0.45 * z_d + 0.20 * z_e + 0.35 * z_x).astype(np.float32)
         return (0.65 * z_d + 0.35 * z_e).astype(np.float32)
 
-    def to_dict(self) -> dict[str, float]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "w_lgbm": self.w_lgbm,
             "w_catboost": self.w_catboost,
             "w_deep_dfc": self.w_deep_dfc,
+            "t_lgbm": self.t_lgbm,
+            "t_catboost": self.t_catboost,
+            "t_deep_dfc": self.t_deep_dfc,
             "temperature": self.temperature,
             "benign_logit_bias": self.benign_logit_bias,
+            "fusion_mode": self.fusion_mode,
             "ood_dist_mean": self.ood_dist_mean,
             "ood_dist_std": self.ood_dist_std,
             "ood_ent_mean": self.ood_ent_mean,
@@ -204,7 +276,18 @@ class CalibratedMetaFusion:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CalibratedMetaFusion:
-        return cls(**{k: float(v) for k, v in data.items() if k in cls.__dataclass_fields__})
+        kwargs: dict[str, Any] = {}
+        for k, v in data.items():
+            if k not in cls.__dataclass_fields__:
+                continue
+            if k == "fusion_mode":
+                kwargs[k] = str(v)
+            else:
+                kwargs[k] = float(v)
+        # 历史 v2.0.x 检查点无 fusion_mode 键，自动回退 log_linear 保持加载一致
+        if "fusion_mode" not in kwargs:
+            kwargs["fusion_mode"] = "log_linear"
+        return cls(**kwargs)
 
 
 @dataclass
@@ -484,6 +567,7 @@ class DeepDfcHybridCascade:
         )
         meta: dict[str, Any] = {
             "engine_version": "2.0",
+            "version": "2.1.0",
             "architecture": "Deep-DFC Hybrid Cascade",
             "class_names": self.class_names,
             "num_classes": self.num_classes,

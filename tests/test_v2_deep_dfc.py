@@ -11,6 +11,7 @@ from nids.config import NidsConfig
 from nids.datasets.synthetic import build_synthetic_bundle
 from nids.features import CANONICAL_FEATURE_DIM
 from nids.models import (
+    CalibratedMetaFusion,
     DeepDfcArchConfig,
     DeepDfcHybridCascade,
     DeepDfcLoss,
@@ -229,3 +230,82 @@ def test_end_to_end_v2_deep_dfc_hybrid_cascade_training_and_reload(tmp_path: Pat
     )
     assert pred_ema.ema_report is not None
     assert pred_ema.ema_report.total_seen == 32
+
+
+def test_gbdt_bayes_prior_restoration_and_per_branch_calibrated_fusion(tmp_path: Path) -> None:
+    """验收方案 B 推理贝叶斯还原（含零非活跃类泄漏、持久化与旧版兼容）及逐分支独立温度融合。"""
+    # 1. 验证精确贝叶斯还原数学恒等式：P_restored(c|x) ∝ P_weighted(c|x) / w_c
+    branch = GbdtEnsembleBranch(num_classes=5)
+    branch.active_classes_ = [0, 1, 4]
+    branch.class_weights_ = {0: 1.0, 1: 2.0, 4: 2.5}
+    branch.apply_bayes_deweighting_ = True
+
+    p_weighted = np.array([[0.40, 0.40, 0.0, 0.0, 0.20]], dtype=np.float32)
+    p_restored = branch._apply_bayes_prior_restore(p_weighted)
+    # 理论值：[0.4/1.0, 0.4/2.0, 0, 0, 0.2/2.5] = [0.40, 0.20, 0, 0, 0.08] -> 归一化 [0.588235, 0.294118, 0, 0, 0.117647]
+    expected = np.array([[0.40, 0.20, 0.0, 0.0, 0.08]], dtype=np.float64)
+    expected /= expected.sum()
+    assert np.allclose(p_restored, expected, atol=1e-6)
+    assert p_restored[0, 2] == 0.0 and p_restored[0, 3] == 0.0
+
+    # 2. 验证 GBDT 训练提权 + 验证同权早停 + 保存/重载 class_weights 往返一致
+    rng = np.random.default_rng(17)
+    x = rng.normal(size=(400, CANONICAL_FEATURE_DIM)).astype(np.float32)
+    y = np.array([0] * 280 + [1] * 80 + [4] * 40, dtype=np.int64)
+    x[y == 1, 0] += 3.5
+    x[y == 4, 1] += 4.0
+    perm = rng.permutation(len(y))
+    x, y = x[perm], y[perm]
+
+    gbdt = GbdtEnsembleBranch(
+        num_classes=10,
+        cfg=GbdtHyperConfig(
+            lgbm_n_estimators=40,
+            catboost_iterations=40,
+            use_catboost=False,
+            early_stopping_rounds=10,
+            apply_bayes_deweighting=True,
+        ),
+    ).fit(x[:300], y[:300], x[300:], y[300:])
+    assert gbdt.class_weights_[0] == 1.0
+    assert gbdt.class_weights_[4] > gbdt.class_weights_[1] > 1.0
+    gbdt.save(tmp_path / "gbdt_b")
+    gbdt_reloaded = GbdtEnsembleBranch.load(tmp_path / "gbdt_b")
+    assert gbdt_reloaded.apply_bayes_deweighting_ is True
+    assert gbdt_reloaded.class_weights_ == gbdt.class_weights_
+    assert np.allclose(
+        gbdt.predict_lgbm_proba(x[300:]),
+        gbdt_reloaded.predict_lgbm_proba(x[300:]),
+        atol=1e-6,
+    )
+
+    # 3. 验证逐分支独立温度校准对齐尖锐 GBDT 与柔化深度分支，且兼容旧版 log_linear 检查点
+    n_val = 600
+    y_val = rng.integers(0, 3, size=n_val)
+    # 构造 ~80% 准确率的真实含噪分数，使 *3.5 显著过自信、*0.35 显著欠自信
+    base_logits = rng.normal(0.0, 1.4, size=(n_val, 3))
+    base_logits[np.arange(n_val), y_val] += 1.8
+
+    def _sm(lg: np.ndarray) -> np.ndarray:
+        s = lg - lg.max(axis=1, keepdims=True)
+        e = np.exp(s)
+        return (e / e.sum(axis=1, keepdims=True)).astype(np.float32)
+
+    p_sharp = _sm(base_logits * 3.5)  # 模拟过自信 GBDT
+    p_soft = _sm(base_logits * 0.35)  # 模拟 Focal+LabelSmoothing 柔化深度分支
+
+    mf = CalibratedMetaFusion().fit(p_sharp, None, p_soft, y_val)
+    assert mf.fusion_mode == "calibrated_linear_prob"
+    assert mf.t_lgbm > 1.5  # 过自信分支应被升温软化
+    assert mf.t_deep_dfc < 0.6  # 过柔分支应被降温拉齐
+    assert 0.2 <= mf.w_lgbm <= 0.8 and 0.2 <= mf.w_deep_dfc <= 0.8
+
+    fused_p = mf.fuse(p_sharp, None, p_soft)
+    assert np.allclose(fused_p.sum(axis=1), 1.0, atol=1e-5)
+    assert np.allclose(CalibratedMetaFusion.from_dict(mf.to_dict()).fuse(p_sharp, None, p_soft), fused_p, atol=1e-6)
+
+    # 旧版 JSON 无 fusion_mode 时自动回退 log_linear
+    legacy_mf = CalibratedMetaFusion.from_dict(
+        {"w_lgbm": 0.5, "w_catboost": 0.2, "w_deep_dfc": 0.3, "temperature": 0.85}
+    )
+    assert legacy_mf.fusion_mode == "log_linear"

@@ -266,7 +266,7 @@ def create_app(
 
     app = FastAPI(
         title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek)",
-        version="2.0.3",
+        version="2.1.0",
         description="基于可微深度模糊原型 (Deep-DFC)、级联树/神经网络与 Split Conformal 拒识的入侵检测服务",
         lifespan=_lifespan,
     )
@@ -302,7 +302,7 @@ def create_app(
         det = detector_box["instance"]
         return {
             "status": "ok" if det is not None else "model_not_loaded",
-            "version": "2.0.3",
+            "version": "2.1.0",
             "auth_required": bool(configured_key),
             "engine_version": det.engine_version if det else "none",
             "architecture": det.meta.get("architecture", "AFCM-MoE") if det else "none",

@@ -374,23 +374,31 @@ class DeepDfcCascadeTrainer:
         seed = self.config.project.seed
         set_global_seed(seed)
 
-        # 1. 严格四划分：将训练数据拆分为三份互不重叠子集（外加完全留出的测试集）
-        #   - fit_idx (~74%) : 仅用于预处理器拟合、Stage-0、GBDT 与 Deep-DFC 权重训练
-        #   - val_idx (~13%) : 仅用于模型早停选模、Stage-0 阈值、Meta-Fusion 权重与 Deep-DFC 锚点校准
-        #   - cal_idx (~13%) : 训练与模型选择全程完全不可见的独立校准集，专门用于 Split Conformal 有限样本校准
-        val_ratio = self.config.training.val_split
-        holdout_ratio = min(max(val_ratio * 1.6, 0.20), 0.34)
-        indices = np.arange(len(bundle.y_train))
+        # 1. 自适应严格四划分：保证 Split Conformal 校准集 100% 独立，同时在大数据集上恢复训练样本量
+        #   - fit_idx (~82%–89%) : 仅用于预处理器拟合、Stage-0、GBDT 与 Deep-DFC 权重训练
+        #   - val_idx (~8%–10%)  : 仅用于早停选模、Stage-0 阈值、逐分支温度与 Meta-Fusion 权重及原型锚点校准
+        #   - cal_idx (<=20,000) : 训练与模型选择全程完全不可见的独立校准集，专用于 Split Conformal
+        n_total = len(bundle.y_train)
+        indices = np.arange(n_total)
         _, counts = np.unique(bundle.y_train, return_counts=True)
         strat_all = bundle.y_train if np.all(counts >= 4) and len(counts) > 1 else None
+        if n_total >= 4000:
+            val_target = min(int(round(0.10 * n_total)), 50000)
+            cal_target = min(int(round(0.08 * n_total)), 20000)
+        else:
+            val_target = max(int(round(0.12 * n_total)), len(counts) * 2)
+            cal_target = max(int(round(0.10 * n_total)), len(counts) * 2)
+        holdout_size = min(val_target + cal_target, int(0.34 * n_total))
+        cal_frac_of_hold = min(max(cal_target / max(holdout_size, 1), 0.25), 0.6)
+
         tr_idx, hold_idx = train_test_split(
-            indices, test_size=holdout_ratio, random_state=seed, stratify=strat_all
+            indices, test_size=holdout_size, random_state=seed, stratify=strat_all
         )
         y_hold = bundle.y_train[hold_idx]
         _, h_counts = np.unique(y_hold, return_counts=True)
         strat_hold = y_hold if np.all(h_counts >= 2) and len(h_counts) > 1 else None
         va_idx, cal_idx = train_test_split(
-            hold_idx, test_size=0.5, random_state=seed + 1, stratify=strat_hold
+            hold_idx, test_size=cal_frac_of_hold, random_state=seed + 1, stratify=strat_hold
         )
 
         x_tr_raw = bundle.x_train[tr_idx]
@@ -454,11 +462,17 @@ class DeepDfcCascadeTrainer:
             cfg=GbdtHyperConfig(
                 lgbm_n_estimators=v2.lgbm_n_estimators,
                 lgbm_num_leaves=v2.lgbm_num_leaves,
+                lgbm_max_depth=v2.lgbm_max_depth,
                 lgbm_learning_rate=v2.lgbm_learning_rate,
+                lgbm_min_child_samples=v2.lgbm_min_child_samples,
+                lgbm_feature_fraction=v2.lgbm_feature_fraction,
+                lgbm_reg_lambda=v2.lgbm_reg_lambda,
                 use_catboost=v2.use_catboost,
                 catboost_iterations=v2.catboost_iterations,
                 catboost_depth=v2.catboost_depth,
                 catboost_learning_rate=v2.catboost_learning_rate,
+                catboost_l2_leaf_reg=v2.catboost_l2_leaf_reg,
+                apply_bayes_deweighting=v2.gbdt_apply_bayes_deweighting,
                 seed=seed,
             ),
         ).fit(x_tr_gbdt, y_tr, x_va_gbdt, y_va)
@@ -525,10 +539,11 @@ class DeepDfcCascadeTrainer:
         )
         if verbose:
             console.print(
-                f"  校准权重: LightGBM={meta_fusion.w_lgbm:.3f}, "
-                f"CatBoost={meta_fusion.w_catboost:.3f}, "
-                f"Deep-DFC={meta_fusion.w_deep_dfc:.3f}, "
-                f"Temp={meta_fusion.temperature:.3f}, "
+                f"  校准权重 ({meta_fusion.fusion_mode}): "
+                f"LightGBM={meta_fusion.w_lgbm:.3f} (T={meta_fusion.t_lgbm:.2f}), "
+                f"CatBoost={meta_fusion.w_catboost:.3f} (T={meta_fusion.t_catboost:.2f}), "
+                f"Deep-DFC={meta_fusion.w_deep_dfc:.3f} (T={meta_fusion.t_deep_dfc:.2f}), "
+                f"PostT={meta_fusion.temperature:.3f}, "
                 f"独立 Conformal (n={len(y_cal)}) q_hat={conformal_guard.q_hat:.4f} (alpha={v2.conformal_alpha})"
             )
 

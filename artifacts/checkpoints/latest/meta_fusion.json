@@ -1,14 +1,18 @@
 {
-  "w_lgbm": 0.5015443521887077,
-  "w_catboost": 0.14104347688707922,
-  "w_deep_dfc": 0.35741217092421307,
-  "temperature": 0.8467523700613644,
+  "w_lgbm": 0.5986740366124853,
+  "w_catboost": 0.08786446836281295,
+  "w_deep_dfc": 0.3134614950247016,
+  "t_lgbm": 0.9939737431474621,
+  "t_catboost": 0.8792226328218146,
+  "t_deep_dfc": 0.7547178949554276,
+  "temperature": 0.9366052197851107,
   "benign_logit_bias": 0.0,
-  "ood_dist_mean": 0.028502896428108215,
-  "ood_dist_std": 0.11083120852708817,
-  "ood_ent_mean": 0.9064774513244629,
-  "ood_ent_std": 0.0085178567096591,
-  "ood_exc_mean": 0.0015530289383605123,
+  "fusion_mode": "calibrated_linear_prob",
+  "ood_dist_mean": 0.0282577071338892,
+  "ood_dist_std": 0.0983182042837143,
+  "ood_ent_mean": 0.90397709608078,
+  "ood_ent_std": 0.009481116198003292,
+  "ood_exc_mean": 0.0013263440923765302,
   "ood_exc_std": 0.05,
-  "ood_threshold": 4.433568000793457
+  "ood_threshold": 4.695407867431641
 }

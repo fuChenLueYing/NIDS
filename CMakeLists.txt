@@ -4,7 +4,7 @@ if(POLICY CMP0141)
     set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded")
 endif()
 project(ModernNIDS
-    VERSION 2.0.3
+    VERSION 2.1.0
     DESCRIPTION "NIDS C++20 Core Engine (AFCM++ & 76-Dim Causal Zeek Stream Aggregator)"
     LANGUAGES CXX
 )

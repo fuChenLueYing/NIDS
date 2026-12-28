@@ -1,12 +1,12 @@
-# NIDS v2.0 — 网络入侵检测系统
+# NIDS v2.1 — 网络入侵检测系统
 
-[![Release](https://img.shields.io/badge/Release-v2.0.3-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Release](https://img.shields.io/badge/Release-v2.1.0-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20CMake-00599C.svg)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8-0A9396.svg)](zeek/scripts/nids_features.zeek)
 [![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/deep_dfc_net.py)
 
-本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.0.3`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）基础上进行了特征体系、模型结构、运行时安全与工程可移植性迭代。
+本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.1.0`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）与 `v2.0` 基础上持续演进，重点完善了特征体系、树/深度异构校准融合、运行时安全边界与跨平台工程可移植性。
 
 系统包含 **Zeek 连接日志采集脚本**、**C++20 / Python 76 维流特征聚合器**、**梯度提升树（LightGBM、CatBoost）与神经网络（含模糊原型层）级联融合引擎**、**Split Conformal 拒识模块**、**TreeSHAP 告警解释**、**ADWIN 风格均值漂移与 PSI 监测** 以及 **支持鉴权的 FastAPI + WebSocket 监控看板**。
 
@@ -14,7 +14,7 @@
 
 ---
 
-## 当前已实现的主要功能（v2.0.3）
+## 当前已实现的主要功能（v2.1.0）
 
 1. **统一 76 维特征与事件时间因果窗口近似**（[schema.py](src/nids/features/schema.py)、[preprocessor.py](src/nids/features/preprocessor.py)、[feature_aggregator.cpp](cpp/src/feature_aggregator.cpp)）
    - 将流记录映射到固定的 76 维特征表，数据源未提供的列保持为 `NaN`（树模型直接使用原生 `NaN` 分裂，深度分支额外输入 76 维二值缺失掩码）。
@@ -28,39 +28,40 @@
    - 后台 Zeek 日志监听（`tail_zeek_log` + `TailCursor`）仅在服务启动时文件**已存在**的情况下从尾部开始，后创建的文件从偏移 `0` 读取；采用逐行字节偏移推进、单条记录检测异常隔离（在 `/api/health` 记录 `record_errors` 而不重启跳过同块后续行）与持久化游标恢复，处理半行写入、轮转/截断与损坏 JSON 行。
    - `nids-core` 使用标准 CMake + C++20 构建，支持 Linux、macOS 与 Windows。
 
-3. **v2.0 级联检测引擎（代码名称：`Deep-DFC Hybrid Cascade`）**（[src/nids/models/](src/nids/models/)）
+3. **v2.1 级联检测引擎（代码名称：`Deep-DFC Hybrid Cascade`）**（[src/nids/models/](src/nids/models/)）
    - **Stage 0 快速筛选 + 预截断越界前置拦截**：在执行 Stage-0 早退前先计算预截断输入越界分，越界异常流禁止早退；运行时不再屏蔽早退流的 OOD/Conformal 检查，且早退流命中 OOD 或 Conformal 拒识时 `is_zero_day_anomaly` 字段与最终告警标签保持一致。早退开关可按场景启停。
-   - **Stage 1A 树分支**：多分类 `LightGBM` 与 `CatBoost`（原生处理 `NaN`）。
-   - **Stage 1B 深度分支与 ONNX 契约**：由 `PLR-TabM`、作用于 7 组特征的双向线性状态空间模块（简化实现）与 `Deep-DFC` Student-t 模糊原型层（6 正常原型 + 12 攻击原型，逐原型逐维缩放权重）组成，使用 PyTorch `dynamo=True, external_data=False` 导出为内嵌权重的真正单文件 `deep_dfc.onnx`（不生成 `.onnx.data` sidecar）。完整性检查会校验历史外部权重文件是否存在；ONNX 加载失败时自动回退 `deep_dfc.pt`。
+   - **Stage 1A 树分支（方案 B 贝叶斯先验还原 + 跨日抗过拟合正则）**：多分类 `LightGBM`（`max_depth=9`、`min_child_samples=60`、`reg_lambda=5.0`）与 `CatBoost`（`l2_leaf_reg=6.0`），原生处理 `NaN`。训练与验证早停采用一致的温和类别权重以关注稀缺类，推理输出端自动按 $P(c\mid x) \propto P_w(c\mid x)/w_c$ 精确还原未扭曲的类别先验。
+   - **Stage 1B 深度分支与单文件 ONNX 契约**：由 `PLR-TabM`（附频率平滑正则）、作用于 7 组特征的双向线性状态空间模块（简化实现）与 `Deep-DFC` Student-t 模糊原型层（8 正常原型 + 12 攻击原型，附逐维精度正则）组成，使用 PyTorch `dynamo=True, external_data=False` 导出为内嵌权重的真正单文件 `deep_dfc.onnx`（不生成 `.onnx.data` sidecar）。完整性检查会校验历史外部权重文件是否存在；ONNX 加载失败时自动回退 `deep_dfc.pt`。
+   - **逐分支独立温度对齐与校准概率融合**：在验证集上先为 `LightGBM`、`CatBoost`、`Deep-DFC` 分别拟合独立温度系数对齐量纲，再在概率空间执行凸组合融合（兼顾容错与概率校准，向下兼容旧版 `log_linear` 检查点）。
    - **在线 EMA 原型微调（默认关闭，需加载 `deep_dfc.pt`）**：启用或已发生原型更新时，Stage-1B 自动由静态 ONNX 切换为动态 PyTorch 推理，确保 EMA 更新真实作用于后续检测结果；回滚至初始锚点后恢复 ONNX 后端。若检查点为 ONNX-only（不含 `deep_dfc.pt`），则拒绝开启 EMA（API 返回 HTTP `400`），绝不实例化未训练随机网络。
    - 保留 `v1.0`（`AFCM-MoE`，已暂停进一步维护，权重文件 `afcm_moe.pt` / `nids_afcm_moe.onnx`）加载兼容路径。
 
-4. **拒识、解释、漂移监测与安全边界**（[src/nids/runtime/](src/nids/runtime/)、[index.html](src/nids/web/index.html)）
-   - **纯全局四分集 Split Conformal**：在全程未参与训练、早停与融合的独立校准折上计算全局有限样本分位数 `q_hat`（默认 `mode="global"`，移除了旧版混用部分类别阈值与 `0.995` 人工截断），并严格区分“Conformal 集合覆盖率”与“OOD 触发拒识”。
+4. **自适应四分集拒识、解释、漂移监测与安全边界**（[src/nids/runtime/](src/nids/runtime/)、[index.html](src/nids/web/index.html)）
+   - **自适应四分集纯全局 Split Conformal**：在大数据集上将独立校准集收敛至 `min(8%, 20,000)` 条（在保证 100% 独立性的同时把训练拟合数据比例从 `76%` 恢复至 `82%–89%`），默认 `mode="global"` 计算无截断有限样本分位数 `q_hat`，并严格区分“Conformal 集合覆盖率”与“OOD 触发拒识”。
    - **告警解释与降级观测**：对告警流调用 `shap.TreeExplainer`（针对 LightGBM）；将依赖缺失、初始化异常、运行异常区分记录，暴露于 `/api/health` 的 `explainer` 字段，并在降级为 `FeatureDeviation` 时写入 `fallback_reason`。
    - **双路可恢复漂移监测**：拉普拉斯平滑 `PSI` + ADWIN 风格有界滑窗均值突变检测器，分别监测拒识率与原型偏离度；流量恢复稳定后自动从 `drifting` 恢复为 `stable`。
    - **鉴权与看板兼容 + fail-closed**：非回环地址（如 `0.0.0.0`）未设置 `--api-key` / `NIDS_API_KEY` 时默认拒绝启动（除非隔离实验环境显式传 `--allow-insecure-no-auth`）；内置 Web 看板支持输入并保存在 `sessionStorage` 的 API Key，REST 携带 `X-API-Key`，WebSocket 采用握手后首帧 JSON 认证（密钥不进入 URL），全部动态输出经 HTML 转义并附带 CSP 安全头。
 
 ---
 
-## 离线测试中数据摘要（v2.0 实测 vs 历史 v1.0 参考值）
+## 离线测试中数据摘要（v2.1.0 实测 vs 历史 v1.0 参考值）
 
 > 以下均为本机环境（RTX 3060 Laptop GPU + CPU ONNX Runtime）在公开数据集上的**离线测试中数据**（见 [artifacts/benchmark_results_v2.json](artifacts/benchmark_results_v2.json)）。其中 **UNSW-NB15** 为官方全量分割，**CIC-DDoS2019** 与 **CSE-CIC-IDS2018** 为**配额抽样子集**（详见 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）。
-> **评测口径说明**：`v2.0.3` 通过 `nids benchmark --eval-only` 在不重训模型权重的前提下，对 4 组本地权重执行纯推理复评并写入权重指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.0 SHA-256 一致；CIC 系列 v2.0 采用跨 chunk 10 秒尾部特征而历史 v1.0 参考值沿用旧特征批处理，并非逐条特征完全同源输入）。
+> **评测口径说明**：`v2.1.0` 已在 4 组数据集上使用上述 5 项算法改进完整重训并导出单文件 ONNX，同时记录了检查点 SHA-256 指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.1 SHA-256 完全一致；CIC 系列 v2.1 采用跨 chunk 10 秒尾部特征而历史 v1.0 沿用旧特征批处理）。
 
 | 评测数据集（类型 / 测试样本数） | 版本 | Accuracy | Macro-F1 | Weighted-F1 | Binary DR | Binary FPR | ROC-AUC | PR-AUC |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **UNSW-NB15** *(官方全量 8 类 / 82,332)* | 历史 v1.0 参考 | **77.04%** | 49.52% | 77.63% | 97.09% | **22.91%** | 0.9805 | 0.9859 |
-| | v2.0 | 74.94% | **52.16%** | **77.65%** | **98.48%** | 28.71% | **0.9826** | **0.9873** |
-| **CSE-CIC-IDS2018** *(配额抽样 6 类时序 / 82,823)* | 历史 v1.0 参考 | **89.03%** | 81.79% | **88.55%** | 91.05% | **1.71%** | 0.9822 | 0.9832 |
-| | v2.0 | 87.92% | **81.84%** | 87.82% | **92.16%** | 2.85% | **0.9854** | **0.9856** |
-| **CIC-DDoS2019** *(配额抽样 2 类二分类 / 152,353)* | 历史 v1.0 参考 | **99.88%** | **99.79%** | **99.88%** | 99.98% | **0.62%** | 0.999985 | 0.999997 |
-| | v2.0 | 99.79% | 99.62% | 99.79% | 99.98% | 1.18% | **0.999990** | **0.999998** |
-| **三库合并** *(10 类 / 317,508)* | 历史 v1.0 参考 | **90.86%** | **73.16%** | **91.77%** | 97.84% | **9.48%** | 0.9942 | 0.9973 |
-| | v2.0 | 89.62% | 72.12% | 90.98% | **98.31%** | 12.39% | **0.9946** | **0.9974** |
+| **UNSW-NB15** *(官方全量 8 类 / 82,332)* | 历史 v1.0 参考 | 77.04% | 49.52% | 77.63% | 97.09% | 22.91% | 0.9805 | 0.9859 |
+| | **v2.1.0** | **77.70%** | **50.82%** | **78.57%** | **97.27%** | **22.29%** | **0.9824** | **0.9871** |
+| **CSE-CIC-IDS2018** *(配额抽样 6 类时序 / 82,823)* | 历史 v1.0 参考 | 89.03% | 81.79% | 88.55% | **91.05%** | 1.71% | 0.9822 | 0.9832 |
+| | **v2.1.0** | **89.28%** | **82.48%** | **88.80%** | 90.68% | **1.67%** | **0.9849** | **0.9848** |
+| **CIC-DDoS2019** *(配额抽样 2 类二分类 / 152,353)* | 历史 v1.0 参考 | **99.88%** | **99.79%** | **99.88%** | **99.98%** | **0.62%** | **0.999985** | 0.999997 |
+| | **v2.1.0** | 99.82% | 99.68% | 99.82% | 99.98% | 0.96% | 0.999982 | **0.999997** |
+| **三库合并** *(10 类 / 317,508)* | 历史 v1.0 参考 | 90.86% | 73.16% | 91.77% | **97.84%** | 9.48% | **0.99423** | **0.99726** |
+| | **v2.1.0** | **91.34%** | **73.19%** | **92.08%** | 97.81% | **8.48%** | 0.99421 | 0.99720 |
 
-- **纯全局 Split Conformal 与早退攻击分流审计（测试中数据，$\alpha=0.05$）**：Full 路径实测覆盖率为 `91.97%`（UNSW）、`90.81%`（CIC-IDS2018）、`88.71%`（CIC-DDoS2019）、`93.25%`（三库合并）；默认 Early-Exit 路径下，明确拆分**攻击早退路由率**与**最终早退漏检率**：UNSW 两者均为 `0.0000%`；CIC-DDoS2019 路由率为 `0.0086%`，但全部 `0.0086%` 均被 Conformal 护栏挽救，**最终早退漏检率为 `0.0000%`**；CIC-IDS2018 与三库合并最终早退漏检率分别为 `0.4326%` 与 `0.2401%`。
-- **LOAO 留出测试客观说明（UNSW `Reconnaissance`）**：测试中总捕获率 `87.16%` 全部来自监督分类器向其他攻击类的跨类泛化，纯 OOD/Conformal 在当时 `0.02%` 正常拒识阈值下带来的**独立新增捕获率为 `0.00%`**（纯几何 OOD 连续排序 ROC-AUC 为 `0.9895`）。
+- **纯全局 Split Conformal 与早退攻击分流审计（测试中数据，$\alpha=0.05$）**：Full 路径实测覆盖率为 `91.89%`（UNSW）、`90.95%`（CIC-IDS2018）、`83.54%`（CIC-DDoS2019）、`93.24%`（三库合并）；默认 Early-Exit 路径下，UNSW 攻击早退路由率与最终漏检率均为 `0.0000%`；CIC-DDoS2019 路由率 `0.0086%` 全部被 Conformal 护栏挽救，**最终早退漏检率为 `0.0000%`**；CIC-IDS2018 与三库合并最终早退漏检率分别为 `0.4786%` 与 `0.2439%`。
+- **LOAO 留出测试客观说明（UNSW `Reconnaissance`）**：测试中总捕获率 `82.38%` 主要来自监督分类器向其他攻击类的跨类泛化（`82.35%`），纯 OOD/Conformal 触发率为 `26.40%`，带来的**独立新增捕获率为 `0.03%`**（正常流 Conformal 拒识率 `0.10%`，纯几何 OOD 连续排序 ROC-AUC 为 `0.9867`）。
 - 更多逐类数据、EMA 推理差分、延迟测试与局限性请见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) 与 [docs/V2_VS_V1_COMPARISON.md](docs/V2_VS_V1_COMPARISON.md)。
 
 ---

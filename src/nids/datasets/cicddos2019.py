@@ -894,7 +894,7 @@ def stream_sample_cic_zip_to_canonical(
 
 
 def save_processed_bundle_npz(bundle: DatasetBundle, npz_path: str | Path) -> Path:
-    """将处理完成的 DatasetBundle 持久化为高压缩 float32 NPZ 缓存（极省磁盘空间）。"""
+    """将处理完成的 DatasetBundle（含采样来源与归档 provenance）持久化为高压缩 float32 NPZ 缓存。"""
     out = Path(npz_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -910,6 +910,7 @@ def save_processed_bundle_npz(bundle: DatasetBundle, npz_path: str | Path) -> Pa
                     "class_names": bundle.class_names,
                     "dataset_name": bundle.dataset_name,
                     "raw_label_counts": bundle.raw_label_counts,
+                    "provenance": bundle.provenance,
                 },
                 ensure_ascii=False,
             )
@@ -919,7 +920,7 @@ def save_processed_bundle_npz(bundle: DatasetBundle, npz_path: str | Path) -> Pa
 
 
 def load_processed_bundle_npz(npz_path: str | Path) -> DatasetBundle:
-    """从压缩 NPZ 缓存秒级恢复 DatasetBundle。"""
+    """从压缩 NPZ 缓存秒级恢复 DatasetBundle 与其来源 provenance 元数据。"""
     with np.load(npz_path, allow_pickle=False) as data:
         meta = json.loads(str(data["meta_json"].item()))
         return DatasetBundle(
@@ -931,6 +932,7 @@ def load_processed_bundle_npz(npz_path: str | Path) -> DatasetBundle:
             class_names=list(meta["class_names"]),
             dataset_name=str(meta["dataset_name"]),
             raw_label_counts=dict(meta.get("raw_label_counts", {})),
+            provenance=dict(meta.get("provenance", {})),
         )
 
 

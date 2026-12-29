@@ -98,7 +98,10 @@ def train(
         "deep_dfc_cascade",
         help="核心算法引擎: deep_dfc_cascade (v2.0 重构版方案B) | afcm_moe (v1.0 基线)",
     ),
-    config_path: str = typer.Option("configs/default.yaml", help="YAML 配置文件路径"),
+    config_path: str | None = typer.Option(
+        None,
+        help="可选 YAML 配置文件路径（未指定时优先读取当前目录 configs/default.yaml，否则使用内置默认配置）",
+    ),
     save_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型与 ONNX 保存目录"),
     max_samples: int | None = typer.Option(None, help="每个 split 的最大抽样数"),
 ) -> None:
@@ -206,7 +209,10 @@ def replay(
 @app.command()
 def benchmark(
     data_dir: str = typer.Option(..., help="包含三大原始数据集子目录的根目录路径"),
-    config_path: str = typer.Option("configs/default.yaml", help="YAML 配置文件路径"),
+    config_path: str | None = typer.Option(
+        None,
+        help="可选 YAML 配置文件路径（未指定时优先读取当前目录 configs/default.yaml，否则使用内置默认配置）",
+    ),
     output_json: str = typer.Option(
         "artifacts/benchmark_results_v2.json", help="对比基准 JSON 输出路径"
     ),

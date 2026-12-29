@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -24,6 +24,7 @@ class DatasetBundle:
     class_names: list[str] = field(default_factory=lambda: list(CANONICAL_CLASSES))
     dataset_name: str = "custom"
     raw_label_counts: dict[str, int] = field(default_factory=dict)
+    provenance: dict[str, Any] = field(default_factory=dict)
 
     @property
     def num_features(self) -> int:

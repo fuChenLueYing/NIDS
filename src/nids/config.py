@@ -13,7 +13,7 @@ class ProjectConfig(BaseModel):
     """项目基础元数据与设备配置。"""
 
     name: str = "NIDS-Deep-DFC-Hybrid"
-    version: str = "2.1.0"
+    version: str = "2.1.1"
     engine: Literal["deep_dfc_cascade", "afcm_moe"] = "deep_dfc_cascade"
     seed: int = 42
     device: Literal["auto", "cuda", "cpu"] = "auto"

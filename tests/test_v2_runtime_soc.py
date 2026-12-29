@@ -631,3 +631,54 @@ def test_cli_benchmark_eval_only_fails_without_checkpoints(tmp_path: Path) -> No
     )
     assert res.exit_code == 2
     assert "--eval-only" in res.output or "缺失" in res.output
+
+
+def test_default_yaml_matches_code_defaults_and_cli_runs_outside_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验收：configs/default.yaml 与代码内置 NidsConfig 默认值完全一致，且 CLI 在仓库外目录无 configs/ 时正常运行。"""
+    from nids.config import load_config
+
+    repo_yaml = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+    assert load_config(repo_yaml).model_dump() == NidsConfig().model_dump()
+
+    # 切换到仓库外的全新空白目录（不存在 configs/default.yaml）
+    outside_dir = tmp_path / "outside_cwd"
+    outside_dir.mkdir()
+    monkeypatch.chdir(outside_dir)
+    assert not (outside_dir / "configs" / "default.yaml").exists()
+
+    runner = CliRunner()
+    # 1. nids benchmark --eval-only 不应因缺少 configs/default.yaml 报错，而应正常进入检查点校验并返回 exit 2
+    res_bench = runner.invoke(
+        cli_app,
+        [
+            "benchmark",
+            "--data-dir",
+            str(outside_dir),
+            "--checkpoints-root",
+            str(outside_dir / "no_ckpts"),
+            "--eval-only",
+        ],
+    )
+    assert res_bench.exit_code == 2
+    assert "configs/default.yaml" not in res_bench.output
+    assert "--eval-only" in res_bench.output or "缺失" in res_bench.output
+
+    # 2. nids train --dataset synthetic 不传 --config-path 时可在仓库外独立跑通并产出单文件 ONNX
+    res_train = runner.invoke(
+        cli_app,
+        [
+            "train",
+            "--dataset",
+            "synthetic",
+            "--max-samples",
+            "240",
+            "--save-dir",
+            str(outside_dir / "demo_ckpt"),
+        ],
+    )
+    assert res_train.exit_code == 0, res_train.output
+    assert (outside_dir / "demo_ckpt" / "deep_dfc.onnx").is_file()
+    assert not (outside_dir / "demo_ckpt" / "deep_dfc.onnx.data").exists()

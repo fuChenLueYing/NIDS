@@ -1,12 +1,12 @@
 # NIDS v2.1 — 网络入侵检测系统
 
-[![Release](https://img.shields.io/badge/Release-v2.1.0-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Release](https://img.shields.io/badge/Release-v2.1.1-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20CMake-00599C.svg)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8-0A9396.svg)](zeek/scripts/nids_features.zeek)
 [![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/deep_dfc_net.py)
 
-本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.1.0`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）与 `v2.0` 基础上持续演进，重点完善了特征体系、树/深度异构校准融合、运行时安全边界与跨平台工程可移植性。
+本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.1.1`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）与 `v2.0` 基础上持续演进，重点完善了特征体系、树/深度异构校准融合、运行时安全边界与跨平台工程可移植性。
 
 系统包含 **Zeek 连接日志采集脚本**、**C++20 / Python 76 维流特征聚合器**、**梯度提升树（LightGBM、CatBoost）与神经网络（含模糊原型层）级联融合引擎**、**Split Conformal 拒识模块**、**TreeSHAP 告警解释**、**ADWIN 风格均值漂移与 PSI 监测** 以及 **支持鉴权的 FastAPI + WebSocket 监控看板**。
 
@@ -14,7 +14,7 @@
 
 ---
 
-## 当前已实现的主要功能（v2.1.0）
+## 当前已实现的主要功能（v2.1.1）
 
 1. **统一 76 维特征与事件时间因果窗口近似**（[schema.py](src/nids/features/schema.py)、[preprocessor.py](src/nids/features/preprocessor.py)、[feature_aggregator.cpp](cpp/src/feature_aggregator.cpp)）
    - 将流记录映射到固定的 76 维特征表，数据源未提供的列保持为 `NaN`（树模型直接使用原生 `NaN` 分裂，深度分支额外输入 76 维二值缺失掩码）。

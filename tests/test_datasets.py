@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from nids.datasets import (
     CicDdos2019Adapter,
@@ -328,4 +329,73 @@ def test_cic_zip_cross_chunk_temporal_carry_over(tmp_path: Path) -> None:
     idx_win2s = CANONICAL_FEATURES.index("win2s_dst_conn_cnt")
     # 若未跨 chunk 传递尾部，第 4 条（chunk 2 首行）会错误重置为 1.0；跨 chunk 后应连续递增 1..6
     assert np.allclose(x_all[:, idx_win2s], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+
+
+def test_npz_provenance_roundtrip_and_benchmark_cache_restores_zips_scanned(
+    tmp_path: Path,
+) -> None:
+    """验证 NPZ 缓存持久化和恢复 provenance（含 zips_scanned），走缓存路径不会丢失审计字段。"""
+    from nids.config import NidsConfig
+    from nids.datasets.base import DatasetBundle
+    from nids.evaluation.benchmark import build_causal_dataset_bundles, run_full_benchmark_suite
+
+    def _dummy_bundle(name: str, prov: dict[str, object]) -> DatasetBundle:
+        rng = np.random.default_rng(1)
+        x_tr = rng.normal(size=(24, CANONICAL_FEATURE_DIM)).astype(np.float32)
+        y_tr = np.array([0, 1] * 12, dtype=np.int64)
+        x_te = rng.normal(size=(8, CANONICAL_FEATURE_DIM)).astype(np.float32)
+        y_te = np.array([0, 1] * 4, dtype=np.int64)
+        return DatasetBundle(
+            x_train=x_tr,
+            y_train=y_tr,
+            x_test=x_te,
+            y_test=y_te,
+            feature_names=list(CANONICAL_FEATURES),
+            dataset_name=name,
+            provenance=prov,
+        )
+
+    cache_dir = tmp_path / "npz_cache"
+    b_unsw = _dummy_bundle("unsw_nb15_canonical", {"source": "official_full_split"})
+    b_ddos = _dummy_bundle(
+        "cicddos2019_canonical",
+        {"mode": "sample", "zips_scanned": ["CSV-01-12.zip", "CSV-03-11.zip"], "train_rows": 24, "test_rows": 8},
+    )
+    b_18 = _dummy_bundle(
+        "cicids2018_canonical",
+        {"mode": "sample", "zips_scanned": ["archive.zip"], "per_raw_label_cap": 20000, "train_rows": 24, "test_rows": 8},
+    )
+
+    save_processed_bundle_npz(b_unsw, cache_dir / "unsw_nb15_causal.npz")
+    save_processed_bundle_npz(b_ddos, cache_dir / "cicddos2019_sample.npz")
+    save_processed_bundle_npz(b_18, cache_dir / "cicids2018_sample.npz")
+
+    reloaded_18 = load_processed_bundle_npz(cache_dir / "cicids2018_sample.npz")
+    assert reloaded_18.provenance["zips_scanned"] == ["archive.zip"]
+
+    # 即使 data_root 为空（完全走 NPZ 缓存路径），也必须完整恢复 zips_scanned 与样本行数
+    empty_data = tmp_path / "empty_raw"
+    empty_data.mkdir()
+    _, sampling_meta = build_causal_dataset_bundles(
+        data_root=empty_data, cache_dir=cache_dir, seed=42, sampling_mode="sample"
+    )
+    assert sampling_meta["cicddos2019"]["zips_scanned"] == ["CSV-01-12.zip", "CSV-03-11.zip"]
+    assert sampling_meta["cicids2018"]["zips_scanned"] == ["archive.zip"]
+    assert sampling_meta["cicids2018"]["train_rows"] == 24
+
+    # 若缓存丢失 zips_scanned 且原始目录无归档，run_full_benchmark_suite 必须显式报错拦截
+    bad_cache = tmp_path / "bad_cache"
+    save_processed_bundle_npz(b_unsw, bad_cache / "unsw_nb15_causal.npz")
+    save_processed_bundle_npz(b_ddos, bad_cache / "cicddos2019_sample.npz")
+    save_processed_bundle_npz(_dummy_bundle("cicids2018_canonical", {}), bad_cache / "cicids2018_sample.npz")
+    with pytest.raises(ValueError, match="zips_scanned"):
+        run_full_benchmark_suite(
+            data_dir=empty_data,
+            cfg=NidsConfig(),
+            output_json=tmp_path / "out.json",
+            checkpoints_root=tmp_path / "ckpts",
+            cache_dir=bad_cache,
+            run_v1_baseline=False,
+            sampling_mode="sample",
+        )
 

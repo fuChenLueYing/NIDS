@@ -567,7 +567,7 @@ class DeepDfcHybridCascade:
         )
         meta: dict[str, Any] = {
             "engine_version": "2.0",
-            "version": "2.1.0",
+            "version": "2.1.1",
             "architecture": "Deep-DFC Hybrid Cascade",
             "class_names": self.class_names,
             "num_classes": self.num_classes,

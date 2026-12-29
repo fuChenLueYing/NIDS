@@ -450,6 +450,7 @@ def build_causal_dataset_bundles(
             "per_raw_label_cap_train": ddos_cap_tr,
             "per_raw_label_cap_test": ddos_cap_te,
             "max_chunks_per_member": ddos_chunks,
+            "zips_scanned": [],
         },
         "cicids2018": {
             "per_raw_label_cap": ids18_cap,
@@ -464,16 +465,33 @@ def build_causal_dataset_bundles(
     else:
         unsw_dir = data_root / "UNSW_NB15" if (data_root / "UNSW_NB15").exists() else data_root / "unsw_nb15"
         b_unsw = UnswNb15Adapter().load(unsw_dir, mode="canonical", seed=seed)
+        b_unsw.provenance = {
+            "source": "official_full_split",
+            "train_rows": int(len(b_unsw.y_train)),
+            "test_rows": int(len(b_unsw.y_test)),
+        }
         if p_unsw is not None:
             save_processed_bundle_npz(b_unsw, p_unsw)
 
     # 2. CIC-DDoS2019 跨天流式抽取 (01-12 -> 03-11)
     p_ddos = cache_dir / f"cicddos2019_{sampling_mode}.npz" if cache_dir else None
+    ddos_dir = data_root / "CIC-DDoS2019" if (data_root / "CIC-DDoS2019").exists() else data_root / "cicddos2019"
     if p_ddos is not None and p_ddos.exists():
         b_ddos = load_processed_bundle_npz(p_ddos)
+        cached_ddos_zips = list(b_ddos.provenance.get("zips_scanned", []))
+        if not cached_ddos_zips and ddos_dir.is_dir():
+            cached_ddos_zips = [z.name for z in sorted(ddos_dir.glob("*.zip"))]
+        sampling_meta["cicddos2019"]["zips_scanned"] = cached_ddos_zips
+        if b_ddos.provenance:
+            sampling_meta["cicddos2019"]["train_rows"] = int(
+                b_ddos.provenance.get("train_rows", len(b_ddos.y_train))
+            )
+            sampling_meta["cicddos2019"]["test_rows"] = int(
+                b_ddos.provenance.get("test_rows", len(b_ddos.y_test))
+            )
     else:
-        ddos_dir = data_root / "CIC-DDoS2019" if (data_root / "CIC-DDoS2019").exists() else data_root / "cicddos2019"
         if (ddos_dir / "CSV-01-12.zip").exists() and (ddos_dir / "CSV-03-11.zip").exists():
+            ddos_zips = ["CSV-01-12.zip", "CSV-03-11.zip"]
             x_tr, y_tr, cnt_tr = stream_sample_cic_zip_to_canonical(
                 ddos_dir / "CSV-01-12.zip",
                 label_mapper=map_cicddos_label,
@@ -501,20 +519,56 @@ def build_causal_dataset_bundles(
                 class_names=list(CANONICAL_CLASSES),
                 dataset_name="cicddos2019_canonical",
                 raw_label_counts=merged,
+                provenance={
+                    "mode": sampling_mode,
+                    "zips_scanned": ddos_zips,
+                    "per_raw_label_cap_train": ddos_cap_tr,
+                    "per_raw_label_cap_test": ddos_cap_te,
+                    "max_chunks_per_member": ddos_chunks,
+                    "train_rows": int(len(y_tr)),
+                    "test_rows": int(len(y_te)),
+                },
             )
+            sampling_meta["cicddos2019"]["zips_scanned"] = ddos_zips
         else:
             b_ddos = CicDdos2019Adapter().load(ddos_dir, mode="canonical", seed=seed)
+            ddos_zips = [z.name for z in sorted(ddos_dir.glob("*.zip"))] if ddos_dir.is_dir() else []
+            b_ddos.provenance = {
+                "mode": sampling_mode,
+                "zips_scanned": ddos_zips,
+                "per_raw_label_cap_train": ddos_cap_tr,
+                "per_raw_label_cap_test": ddos_cap_te,
+                "max_chunks_per_member": ddos_chunks,
+                "train_rows": int(len(b_ddos.y_train)),
+                "test_rows": int(len(b_ddos.y_test)),
+            }
+            sampling_meta["cicddos2019"]["zips_scanned"] = ddos_zips
+        sampling_meta["cicddos2019"]["train_rows"] = int(len(b_ddos.y_train))
+        sampling_meta["cicddos2019"]["test_rows"] = int(len(b_ddos.y_test))
         if p_ddos is not None:
             save_processed_bundle_npz(b_ddos, p_ddos)
 
     # 3. CSE-CIC-IDS2018 遍历全部 zip 归档 + 带 10s 隔离带按时间顺序切分
     p_18 = cache_dir / f"cicids2018_{sampling_mode}.npz" if cache_dir else None
+    ids18_dir = data_root / "CIC-IDS-2018" if (data_root / "CIC-IDS-2018").exists() else data_root / "cicids2018"
     if p_18 is not None and p_18.exists():
         b_18 = load_processed_bundle_npz(p_18)
+        cached_18_zips = list(b_18.provenance.get("zips_scanned", []))
+        if not cached_18_zips and ids18_dir.is_dir():
+            cached_18_zips = [z.name for z in sorted(ids18_dir.glob("*.zip"))]
+        sampling_meta["cicids2018"]["zips_scanned"] = cached_18_zips
+        sampling_meta["cicids2018"]["train_rows"] = int(
+            b_18.provenance.get("train_rows", len(b_18.y_train))
+        )
+        sampling_meta["cicids2018"]["test_rows"] = int(
+            b_18.provenance.get("test_rows", len(b_18.y_test))
+        )
+        if "per_raw_label_cap" in b_18.provenance:
+            sampling_meta["cicids2018"]["per_raw_label_cap"] = b_18.provenance["per_raw_label_cap"]
     else:
-        ids18_dir = data_root / "CIC-IDS-2018" if (data_root / "CIC-IDS-2018").exists() else data_root / "cicids2018"
         zips = sorted(ids18_dir.glob("*.zip"))
-        sampling_meta["cicids2018"]["zips_scanned"] = [z.name for z in zips]
+        scanned_names = [z.name for z in zips]
+        sampling_meta["cicids2018"]["zips_scanned"] = scanned_names
         x_parts: list[np.ndarray] = []
         y_parts: list[np.ndarray] = []
         ts_parts: list[np.ndarray] = []
@@ -554,7 +608,17 @@ def build_causal_dataset_bundles(
             class_names=list(CANONICAL_CLASSES),
             dataset_name="cicids2018_canonical",
             raw_label_counts=cnt_18,
+            provenance={
+                "mode": sampling_mode,
+                "zips_scanned": scanned_names,
+                "per_raw_label_cap": ids18_cap,
+                "raw_sampled_rows_before_embargo": int(len(y_all)),
+                "train_rows": int(len(y_tr18)),
+                "test_rows": int(len(y_te18)),
+            },
         )
+        sampling_meta["cicids2018"]["train_rows"] = int(len(y_tr18))
+        sampling_meta["cicids2018"]["test_rows"] = int(len(y_te18))
         if p_18 is not None:
             save_processed_bundle_npz(b_18, p_18)
 
@@ -832,6 +896,11 @@ def run_full_benchmark_suite(
         seed=cfg.project.seed,
         sampling_mode=sampling_mode,
     )
+    if not sampling_meta.get("cicids2018", {}).get("zips_scanned"):
+        raise ValueError(
+            "基准审计校验失败：sampling_config.cicids2018.zips_scanned 为空。"
+            "若使用旧版 NPZ 缓存，请重新生成带 provenance 元数据的缓存或确保 --data-dir 指向原始 CIC-IDS-2018 目录。"
+        )
     reuse_set = reuse_existing_v2_names or set()
 
     eval_mode_str = (
@@ -840,7 +909,7 @@ def run_full_benchmark_suite(
         else ("v2_retrain_with_historical_v1_ref" if not run_v1_baseline else "full_train_and_eval")
     )
     results: dict[str, Any] = {
-        "version": "2.1.0",
+        "version": "2.1.1",
         "evaluation_mode": eval_mode_str,
         "architecture": (
             "Deep-DFC Hybrid Cascade v2.1 (Bayes-Restored GBDT + Per-Branch Calibrated Fusion + 4-Way Conformal)"

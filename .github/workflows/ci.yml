@@ -68,15 +68,19 @@ jobs:
           pip install -e . pip-audit
       - name: Run pip-audit (Blocking with Explicit Allowlist)
         # 说明：
-        # 1) ONNX (>=1.22.0) 与 pyarrow (>=23.0.1) 已升级至上游修复版本，任何新漏洞均会阻断 CI；
-        # 2) 仅针对尚无上游修复版本的 LightGBM 本地文本模型解析漏洞 (CVE-2026-92786 / GHSA-fhjh-xqqj-cjf5)
-        #    做精确 ID 豁免：NIDS 仅加载受保护的本地检查点，并在任何模型/ONNX 解析前执行全文件覆盖的
-        #    SHA-256 校验（支持目录外只读 --checksum-manifest）；
-        # 3) PyTorch CPU wheel 来自 pytorch.org 索引而非 PyPI，--skip-editable 与索引差异属预期。
+        # 1) ONNX (>=1.22.0) 与 pyarrow (>=23.0.1) 已升级至上游修复版本，任何未豁免漏洞均会阻断 CI；
+        # 2) LightGBM (CVE-2026-92786 / GHSA-fhjh-xqqj-cjf5，尚无上游补丁)：NIDS 仅加载受保护本地检查点，
+        #    并在任何模型/ONNX 解析前执行全文件覆盖的 SHA-256 校验（支持目录外只读 --checksum-manifest）；
+        # 3) Pillow (CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9，当前 PyPI 最新 13.0.0 尚未发布 13.1.0 修复版)：
+        #    仅经 catboost/shap -> matplotlib 传递引入；触发路径要求对攻击者控制的 TIFF 调用 ImageMath 整除/取模，
+        #    NIDS 代码库不处理 TIFF 且不调用 PIL/ImageMath，实际不适用（待 Pillow 13.1.0 发布后可移除豁免）；
+        # 4) PyTorch CPU wheel 来自 pytorch.org 索引而非 PyPI，--skip-editable 与索引差异属预期。
         run: >-
           pip-audit --desc --skip-editable
           --ignore-vuln CVE-2026-92786
           --ignore-vuln GHSA-fhjh-xqqj-cjf5
+          --ignore-vuln CVE-2026-137940
+          --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
   docker-build:
     name: Verify Multi-Stage Docker Build

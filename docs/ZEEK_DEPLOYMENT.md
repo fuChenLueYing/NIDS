@@ -1,4 +1,4 @@
-# Zeek 与 Docker 部署及接入指南（`v2.1.2`）
+# Zeek 与 Docker 部署及接入指南（`v2.1.3`）
 
 本文档说明如何在 Linux、WSL2 或 Docker 中运行 Zeek 6/7/8 采集脚本，并将 JSONL 日志安全接入 NIDS 检测服务。
 
@@ -33,7 +33,7 @@ docker compose up -d --build
 编排说明（[docker-compose.yml](../docker-compose.yml)）：
 
 - `zeek-sensor` 运行 `zeek/zeek:7.0`，将日志输出至 `./logs/zeek/nids_features.log`；
-- `nids-engine` 使用 [Dockerfile](../Dockerfile) 构建并安装 `/usr/local/bin/nids-core`，后台通过 `NIDS_ZEEK_LOG` 增量监听 Zeek 日志（若服务先于日志文件启动，文件创建后会从字节偏移 `0` 读取，不丢失首批记录；按行推进字节游标并隔离单条记录检测异常，避免重启跳行，异常计数 `record_errors` 与状态见 `/api/health` 的 `zeek_watcher`）。
+- `nids-engine` 使用 [Dockerfile](../Dockerfile) 构建并安装 `/usr/local/bin/nids-core`，以只读方式挂载 `./artifacts:/app/artifacts:ro` 保护模型检查点，后台通过 `NIDS_ZEEK_LOG` 增量监听 Zeek 日志（若服务先于日志文件启动，文件创建后会从字节偏移 `0` 读取，不丢失首批记录；按行推进字节游标并隔离单条记录检测异常，避免重启跳行，异常计数 `record_errors` 与状态见 `/api/health` 的 `zeek_watcher`）。
 
 ---
 

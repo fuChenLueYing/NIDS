@@ -30,7 +30,7 @@ services:
       - "${NIDS_BIND_ADDR:-127.0.0.1}:8088:8088"
     volumes:
       - ./logs:/app/logs
-      - ./artifacts:/app/artifacts
+      - ./artifacts:/app/artifacts:ro
       - ./configs:/app/configs:ro
     environment:
       - NIDS_MODEL_DIR=${NIDS_MODEL_DIR:-/app/artifacts/checkpoints/latest}
@@ -39,6 +39,8 @@ services:
       - NIDS_API_KEY=${NIDS_API_KEY:-}
       - NIDS_ALLOWED_ORIGINS=${NIDS_ALLOWED_ORIGINS:-}
       - NIDS_ALLOW_INSECURE_NO_AUTH=${NIDS_ALLOW_INSECURE_NO_AUTH:-false}
+      - NIDS_VERIFY_CHECKPOINT_MANIFEST=${NIDS_VERIFY_CHECKPOINT_MANIFEST:-false}
+      - NIDS_CHECKPOINT_MANIFEST=${NIDS_CHECKPOINT_MANIFEST:-}
     depends_on:
       - zeek-sensor
     restart: unless-stopped

@@ -1,4 +1,4 @@
-# NIDS v2.1 系统架构与实现说明（`v2.1.2`）
+# NIDS v2.1 系统架构与实现说明（`v2.1.3`）
 
 本文档严格按照当前仓库已实现的代码，说明 **NIDS v2.1** 的流量采集、76 维特征构建、级联模型推理、贝叶斯先验还原与逐分支校准融合、拒识、解释、漂移监测与 Web 看板安全设计。
 
@@ -99,7 +99,7 @@ flowchart TD
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.x 引擎系列架构，当前版本 `v2.1.2`）。
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.x 引擎系列架构，当前版本 `v2.1.3`）。
 2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
 3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
 4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.

@@ -1,12 +1,12 @@
 # NIDS v2.1 — 网络入侵检测系统
 
-[![Release](https://img.shields.io/badge/Release-v2.1.2-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
+[![Release](https://img.shields.io/badge/Release-v2.1.3-10b981.svg)](https://github.com/fuChenLueYing/NIDS)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20%20%2F%20CMake-00599C.svg)](CMakeLists.txt)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Zeek](https://img.shields.io/badge/Sensor-Zeek%206%2F7%2F8-0A9396.svg)](zeek/scripts/nids_features.zeek)
 [![ONNX](https://img.shields.io/badge/Inference-ONNX%20Runtime-005CED.svg)](src/nids/models/deep_dfc_net.py)
 
-本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.1.2`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）与 `v2.0` 基础上持续演进，重点完善了特征体系、树/深度异构校准融合、运行时安全边界与跨平台工程可移植性。
+本项目是一个基于流特征的网络入侵检测系统（当前版本 `v2.1.3`），在 `v1.0`（`AFCM-MoE`，现已暂停维护）与 `v2.0` 基础上持续演进，重点完善了特征体系、树/深度异构校准融合、运行时安全边界与跨平台工程可移植性。
 
 系统包含 **Zeek 连接日志采集脚本**、**C++20 / Python 76 维流特征聚合器**、**梯度提升树（LightGBM、CatBoost）与神经网络（含模糊原型层）级联融合引擎**、**Split Conformal 拒识模块**、**TreeSHAP 告警解释**、**ADWIN 风格均值漂移与 PSI 监测** 以及 **支持鉴权的 FastAPI + WebSocket 监控看板**。
 
@@ -14,7 +14,7 @@
 
 ---
 
-## 当前已实现的主要功能（v2.1.2）
+## 当前已实现的主要功能（v2.1.3）
 
 1. **统一 76 维特征与事件时间因果窗口近似**（[schema.py](src/nids/features/schema.py)、[preprocessor.py](src/nids/features/preprocessor.py)、[feature_aggregator.cpp](cpp/src/feature_aggregator.cpp)）
    - 将流记录映射到固定的 76 维特征表，数据源未提供的列保持为 `NaN`（树模型直接使用原生 `NaN` 分裂，深度分支额外输入 76 维二值缺失掩码）。
@@ -48,7 +48,7 @@
 
 > 以下均为本机环境（RTX 3060 Laptop GPU + CPU ONNX Runtime）在公开数据集上的**离线测试中数据**（见 [artifacts/benchmark_results_v2.json](artifacts/benchmark_results_v2.json)）。其中 **UNSW-NB15** 为官方全量分割，**CIC-DDoS2019** 与 **CSE-CIC-IDS2018** 为**配额抽样子集**（详见 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）。
 >
-> **评测口径与 5 项算法改进说明**：`v2.1.0` 已在 4 组数据集上基于以下 5 项算法改进完整重训并导出单文件 ONNX（`v2.1.1` 与 `v2.1.2` 沿用该批检查点权重，未重训，重点完善了包外 CLI 默认配置、严格缓存溯源/参数一致性、解析前 SHA-256 覆盖校验与依赖安全下限）：① Stage-1A 梯度提升树采用方案 B（训练与验证早停同权提权 + 推理精确贝叶斯先验还原）；② GBDT 抗跨日过拟合正则化；③ 逐分支独立温度对齐与校准概率凸组合融合；④ Deep-DFC 逐维精度正则、PLR 频率平滑正则与 8 正常原型池；⑤ 自适应四分集切分（恢复训练拟合样本比例至 `82%–89%`），详述见 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。报告同时记录了检查点 SHA-256 指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.1 SHA-256 完全一致；CIC 系列 v2.1 采用跨 chunk 10 秒尾部特征而历史 v1.0 沿用旧特征批处理）。
+> **评测口径与 5 项算法改进说明**：`v2.1.0` 已在 4 组数据集上基于以下 5 项算法改进完整重训并导出单文件 ONNX（`v2.1.1`–`v2.1.3` 沿用该批检查点权重，未重训，重点完善了包外 CLI 默认配置、严格缓存溯源/参数一致性、解析前 SHA-256 覆盖校验与依赖安全下限）：① Stage-1A 梯度提升树采用方案 B（训练与验证早停同权提权 + 推理精确贝叶斯先验还原）；② GBDT 抗跨日过拟合正则化；③ 逐分支独立温度对齐与校准概率凸组合融合；④ Deep-DFC 逐维精度正则、PLR 频率平滑正则与 8 正常原型池；⑤ 自适应四分集切分（恢复训练拟合样本比例至 `82%–89%`），详述见 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。报告同时记录了检查点 SHA-256 指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.1 SHA-256 完全一致；CIC 系列 v2.1 采用跨 chunk 10 秒尾部特征而历史 v1.0 沿用旧特征批处理）。
 
 | 评测数据集（类型 / 测试样本数） | 版本 | Accuracy | Macro-F1 | Weighted-F1 | Binary DR | Binary FPR | ROC-AUC | PR-AUC |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -71,6 +71,7 @@
 
 ```text
 NIDS/
+├── LICENSE                              # MIT 开源许可证
 ├── CMakeLists.txt / CMakePresets.json   # 跨平台 C++20 构建与安装配置
 ├── pyproject.toml                       # Python 包定义与核心依赖版本范围
 ├── Dockerfile / docker-compose.yml      # 容器化构建与 Zeek + NIDS 编排
@@ -197,7 +198,7 @@ pytest
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献中的模糊聚类与神经网络结合思路，现已迭代演化为当前的 v2.x 引擎系列代码架构，当前版本 `v2.1.2`）。
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献中的模糊聚类与神经网络结合思路，现已迭代演化为当前的 v2.x 引擎系列代码架构，当前版本 `v2.1.3`）。
 2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
 3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
 4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.

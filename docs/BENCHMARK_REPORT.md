@@ -1,8 +1,8 @@
-# NIDS v2.1 离线性能基准与测试审计报告（`v2.1.2`）
+# NIDS v2.1 离线性能基准与测试审计报告（`v2.1.3`）
 
 > **重要声明**：
 > 1. 本报告中的所有准确率、F1、AUC、覆盖率、加速比与延迟数值，**全部为本地环境在离线公开数据集（其中 CIC-DDoS2019 与 CSE-CIC-IDS2018 为配额抽样子集）及合成压力测试中的测试中数据**，不代表真实生产网络中的固定表现。
-> 2. 原始结果记录于 [artifacts/benchmark_results_v2.json](../artifacts/benchmark_results_v2.json)（顶层已显式拆分 `release_version: "2.1.2"`、`checkpoint_version: "2.1.0"`、`benchmark_run_version: "2.1.0"` 与 `provenance_audit` 字段）。本次 `v2.1.0` 在全部 4 组数据集上使用新算法（GBDT 方案 B 训练提权+同权早停+推理精确贝叶斯还原、跨日正则、逐分支独立温度对齐的概率凸组合融合、Deep-DFC 逐维精度/PLR 频率正则与 8 正常原型池、自适应四分集）**完整重新训练并导出单文件 ONNX**，记录了各检查点文件的 SHA-256 指纹清单（`checkpoint_manifest`）；`v2.1.1`/`v2.1.2` 沿用该批已训练检查点（未重新训练），在 JSON 中已通过 `provenance_audit.backfilled = true` 如实标注 `zips_scanned` 回填来源与提交哈希。后续执行 `nids benchmark` 将强制写入并校验 NPZ 缓存的完整 `source_archives`（文件名/大小/SHA-256）、`seed` 与全部配额参数（禁止从当前目录推断归档来源；默认拒绝与调用参数不匹配的缓存，缓存命中时如实标注 `schema_validated_npz_cache` 且 `raw_archives_rehashed=false`）。
+> 2. 原始结果记录于 [artifacts/benchmark_results_v2.json](../artifacts/benchmark_results_v2.json)（顶层已显式拆分 `release_version: "2.1.3"`、`checkpoint_version: "2.1.0"`、`benchmark_run_version: "2.1.0"` 与 `provenance_audit` 字段）。本次 `v2.1.0` 在全部 4 组数据集上使用新算法（GBDT 方案 B 训练提权+同权早停+推理精确贝叶斯还原、跨日正则、逐分支独立温度对齐的概率凸组合融合、Deep-DFC 逐维精度/PLR 频率正则与 8 正常原型池、自适应四分集）**完整重新训练并导出单文件 ONNX**，记录了各检查点文件的 SHA-256 指纹清单（`checkpoint_manifest`）；`v2.1.1`–`v2.1.3` 沿用该批已训练检查点（未重新训练），在 JSON 中已通过 `provenance_audit.backfilled = true` 如实标注 `zips_scanned` 回填来源与提交哈希。后续执行 `nids benchmark` 将强制写入并校验 NPZ 缓存的完整 `source_archives`（文件名/大小/SHA-256）、`seed` 与全部配额参数（禁止从当前目录推断归档来源；默认拒绝与调用参数不匹配的缓存，缓存命中时如实标注 `schema_validated_npz_cache` 且 `raw_archives_rehashed=false`）。
 > 3. **历史 v1.0 参考值说明**：作者已暂停对 `v1.0` 的进一步维护，表中 `v1.0` 列为保留自先前跑批的**历史 v1.0 参考值**（其中 UNSW 测试集 `x_test`/`y_test` SHA-256 与 v2.1 完全一致；CIC 系列 `y_test` SHA-256 一致，但 v2.1 采用跨 chunk 10 秒尾部传递特征而历史 v1.0 沿用旧特征批处理，不再作为逐条输入完全一致的同源对照）。指标与 JSON 的算术一致性不等于零成本独立复现——完整复现仍需准备原始数据集、训练权重与兼容硬件。
 
 复现命令（代码见 [src/nids/evaluation/benchmark.py](../src/nids/evaluation/benchmark.py)；Windows PowerShell 请将行尾 `\` 换为反引号 `` ` `` 或合并为单行）：

@@ -546,6 +546,21 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
 
         os.chdir(tmp_path)
         assert _detect_git_short_sha() == sha_in_repo
+
+        # 5. UNSW live-scan 即使工作目录存在 data/processed/unsw_nb15_canonical.npz 也禁止静默回退
+        cwd_cache_dir = tmp_path / "data" / "processed"
+        cwd_cache_dir.mkdir(parents=True, exist_ok=True)
+        save_processed_bundle_npz(
+            _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov(seed_val=42)),
+            cwd_cache_dir / "unsw_nb15_canonical.npz",
+        )
+        with pytest.raises(FileNotFoundError, match="禁止静默回退"):
+            build_causal_dataset_bundles(
+                data_root=empty_data,
+                cache_dir=None,
+                seed=42,
+                sampling_mode="sample",
+            )
     finally:
         os.chdir(orig_cwd)
 

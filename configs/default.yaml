@@ -1,5 +1,5 @@
 # =============================================================================
-# NIDS v2.1 默认配置文件 (2.1.2)
+# NIDS v2.1 默认配置文件 (2.1.3)
 # 流程: Zeek 日志提取 -> C++20/Python 76 维特征聚合 -> Stage-0 快速筛选 ->
 #       LightGBM/CatBoost 与深度分支 (PLR-TabM + SSM + Deep-DFC 原型层) 融合 ->
 #       Split Conformal 拒识 + TreeSHAP 归因 + ADWIN/PSI 漂移监测
@@ -7,7 +7,7 @@
 
 project:
   name: "NIDS-Deep-DFC-Hybrid"
-  version: "2.1.2"
+  version: "2.1.3"
   engine: "deep_dfc_cascade" # deep_dfc_cascade (v2.x 引擎系列) | afcm_moe (v1.0)
   seed: 42
   device: "auto" # auto | cuda | cpu

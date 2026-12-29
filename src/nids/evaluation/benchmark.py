@@ -646,15 +646,16 @@ def build_causal_dataset_bundles(
         )
     else:
         unsw_dir = data_root / "UNSW_NB15" if (data_root / "UNSW_NB15").exists() else data_root / "unsw_nb15"
-        b_unsw = UnswNb15Adapter().load(unsw_dir, mode="canonical", seed=seed)
-        unsw_files = [
-            p
-            for p in (
-                unsw_dir / "UNSW_NB15_training-set.csv",
-                unsw_dir / "UNSW_NB15_testing-set.csv",
+        unsw_train_csv = unsw_dir / "UNSW_NB15_training-set.csv"
+        unsw_test_csv = unsw_dir / "UNSW_NB15_testing-set.csv"
+        # 禁止 benchmark live-scan 路径触发适配器静默回退到当前工作目录的 data/processed/*.npz
+        if not unsw_train_csv.is_file() or not unsw_test_csv.is_file():
+            raise FileNotFoundError(
+                f"基准 live-scan 要求存在官方 UNSW-NB15 原始 CSV ({unsw_train_csv}, {unsw_test_csv})，"
+                "已禁止静默回退至默认缓存。"
             )
-            if p.is_file()
-        ]
+        unsw_files = [unsw_train_csv, unsw_test_csv]
+        b_unsw = UnswNb15Adapter().load(unsw_dir, mode="canonical", seed=seed)
         b_unsw.provenance = {
             "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
             "mode": "official_full_split",
@@ -747,13 +748,23 @@ def build_causal_dataset_bundles(
                 },
             )
         else:
-            b_ddos = CicDdos2019Adapter().load(ddos_dir, mode="canonical", seed=seed)
+            # 禁止 benchmark live-scan 路径静默回退至默认工作目录缓存
+            if not ddos_dir.exists():
+                raise FileNotFoundError(
+                    f"基准 live-scan 要求存在原始 CIC-DDoS2019 目录 ({ddos_dir})，"
+                    "已禁止静默回退至默认缓存。"
+                )
             ddos_zip_paths = sorted(ddos_dir.glob("*.zip")) if ddos_dir.is_dir() else []
             ddos_files = ddos_zip_paths or (
                 sorted(list(ddos_dir.rglob("*.parquet")) + list(ddos_dir.rglob("*.csv")))
                 if ddos_dir.is_dir()
                 else ([ddos_dir] if ddos_dir.is_file() else [])
             )
+            if not ddos_files:
+                raise FileNotFoundError(
+                    f"基准 live-scan 在 {ddos_dir} 下未找到任何 CIC-DDoS2019 原始数据文件。"
+                )
+            b_ddos = CicDdos2019Adapter().load(ddos_dir, mode="canonical", seed=seed)
             b_ddos.provenance = {
                 "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
                 "mode": sampling_mode,
@@ -1137,11 +1148,16 @@ def run_full_benchmark_suite(
         seed=cfg.project.seed,
         sampling_mode=sampling_mode,
     )
-    for ds_key in ("cicddos2019", "cicids2018"):
+    for ds_key in ("unsw_nb15", "cicddos2019", "cicids2018"):
         ds_meta = sampling_meta.get(ds_key, {})
-        if not isinstance(ds_meta, dict) or not ds_meta.get("zips_scanned") or not ds_meta.get("source_archives"):
+        if not isinstance(ds_meta, dict) or not ds_meta.get("source_archives"):
             raise ValueError(
-                f"基准审计校验失败：sampling_config.{ds_key} 缺少 zips_scanned 或 source_archives 原始文件清单。"
+                f"基准审计校验失败：sampling_config.{ds_key} 缺少 source_archives 原始文件清单。"
+                "请确保 --data-dir 指向完整原始数据集目录，或重新生成包含完整 provenance 的 NPZ 缓存。"
+            )
+        if ds_key in ("cicddos2019", "cicids2018") and not ds_meta.get("zips_scanned"):
+            raise ValueError(
+                f"基准审计校验失败：sampling_config.{ds_key} 缺少 zips_scanned 归档清单。"
                 "请确保 --data-dir 指向完整原始归档目录，或重新生成包含完整 provenance 的 NPZ 缓存。"
             )
     reuse_set = reuse_existing_v2_names or set()

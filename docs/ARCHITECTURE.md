@@ -1,4 +1,4 @@
-# NIDS v2.1 系统架构与实现说明（`v2.1.1`）
+# NIDS v2.1 系统架构与实现说明（`v2.1.2`）
 
 本文档严格按照当前仓库已实现的代码，说明 **NIDS v2.1** 的流量采集、76 维特征构建、级联模型推理、贝叶斯先验还原与逐分支校准融合、拒识、解释、漂移监测与 Web 看板安全设计。
 
@@ -92,14 +92,14 @@ flowchart TD
    - 漂移状态由当前窗口状态决定，不再被历史累计漂移次数永久锁死；当流量回归稳定后状态自动恢复为 `stable`。
 4. **鉴权、检查点完整性校验、看板兼容与 fail-closed（[api.py](../src/nids/runtime/api.py)、[detector.py](../src/nids/runtime/detector.py)、[index.html](../src/nids/web/index.html)、[cli.py](../src/nids/cli.py)）**：
    - 非回环地址（如 `0.0.0.0`）未设置 `--api-key` / `NIDS_API_KEY` 时默认拒绝启动（fail-closed）；
-   - **可信检查点安全边界**：LightGBM 文本模型解析与 TreeSHAP 依赖可信本地检查点，生产部署必须将模型检查点视为受保护资产（仅加载可信训练产物并限制目录写权限）。训练完成后系统自动写入 `checkpoint_sha256.json`，推理引擎在加载任何权重前优先执行 SHA-256 校验（传入 `--verify-checksum` / `NIDS_VERIFY_CHECKPOINT_MANIFEST=true` 时若清单缺失则直接拒绝加载）；
+   - **可信检查点安全边界与解析前校验**：LightGBM 文本模型解析与 TreeSHAP 依赖可信本地检查点（上游 `CVE-2026-92786`），生产部署必须将模型检查点视为受保护资产并限制目录写权限。系统在 `is_complete_checkpoint()`、`nids serve`/`nids replay` 与 `RealtimeNidsDetector` 中均于调用 `onnx.load_model()` 或解析任何模型文件**之前**先执行 `verify_checkpoint_checksums()`，严格校验 `schema_version`、`model_meta.json` 及当前引擎所需与磁盘现存的全部权重/元数据文件覆盖范围；高安全部署应通过 `--checksum-manifest` / `NIDS_CHECKPOINT_MANIFEST` 指定位于检查点目录之外的只读受保护清单（不单独依赖目录内可重写 JSON 证明可信性）；
    - Web 看板将用户输入的密钥保存在 `sessionStorage`，全部 REST 请求携带 `X-API-Key`，WebSocket 在握手后通过首帧 `{"type": "auth", "api_key": "..."}` 认证（密钥不放入 URL）；页面全部动态文本经 `escapeHtml()` 转义并下发 CSP 响应头。
 
 ---
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.x 引擎系列架构，当前版本 `v2.1.1`）。
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.x 引擎系列架构，当前版本 `v2.1.2`）。
 2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
 3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
 4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.

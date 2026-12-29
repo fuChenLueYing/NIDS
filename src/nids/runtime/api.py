@@ -1,4 +1,4 @@
-"""FastAPI + WebSocket 实时入侵监测 API 与 SOC v2.0 实战看板服务（带 API Key 鉴权与 WebSocket Origin 校验）。"""
+"""FastAPI + WebSocket 实时入侵监测 API 与 SOC 看板服务（带 API Key 鉴权与 WebSocket Origin 校验）。"""
 
 from __future__ import annotations
 
@@ -18,8 +18,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocke
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from nids import __version__ as NIDS_VERSION
 from nids.datasets.synthetic import generate_zeek_records
-from nids.runtime.detector import DetectionResult, RealtimeNidsDetector, is_complete_checkpoint
+from nids.runtime.detector import (
+    CHECKPOINT_CHECKSUM_FILENAME,
+    DetectionResult,
+    RealtimeNidsDetector,
+    is_complete_checkpoint,
+    verify_checkpoint_checksums,
+)
 from nids.runtime.stream import TailCursor, tail_zeek_log
 
 _WEB_INDEX = Path(__file__).resolve().parent.parent / "web" / "index.html"
@@ -174,6 +181,7 @@ def create_app(
     allowed_origins: list[str] | None = None,
     zeek_log_path: str | Path | None = None,
     verify_checkpoint_checksum: bool | None = None,
+    checksum_manifest: str | Path | None = None,
 ) -> FastAPI:
     """构建 NIDS v2.1 FastAPI 应用实例（支持可选 API Key 认证、Origin 校验与 Zeek 日志后台监听）。
 
@@ -201,14 +209,33 @@ def create_app(
         else os.environ.get("NIDS_VERIFY_CHECKPOINT_MANIFEST", "").strip().lower()
         in ("1", "true", "yes")
     )
+    raw_manifest = (
+        str(checksum_manifest)
+        if checksum_manifest is not None
+        else os.environ.get("NIDS_CHECKPOINT_MANIFEST", "").strip()
+    )
+    manifest_path = Path(raw_manifest) if raw_manifest else None
 
     store = TelemetryStore(max_alerts=500, alert_log_path=alert_log_path)
     detector_box: dict[str, RealtimeNidsDetector | None] = {"instance": None}
 
     ckpt = Path(model_dir)
-    if is_complete_checkpoint(ckpt):
+    # 严格解析前验证顺序：在 is_complete_checkpoint() 调用 onnx.load_model() 之前先完成 SHA-256 校验
+    if require_checksum or manifest_path is not None or (ckpt / CHECKPOINT_CHECKSUM_FILENAME).is_file():
+        verify_checkpoint_checksums(
+            ckpt,
+            require_manifest=require_checksum,
+            manifest_path=manifest_path,
+        )
+    if is_complete_checkpoint(
+        ckpt,
+        verify_checksum=require_checksum,
+        manifest_path=manifest_path,
+    ):
         detector_box["instance"] = RealtimeNidsDetector(
-            ckpt, verify_checksum=require_checksum
+            ckpt,
+            verify_checksum=require_checksum,
+            checksum_manifest=manifest_path,
         )
 
     watcher_state: dict[str, Any] = {
@@ -276,7 +303,7 @@ def create_app(
 
     app = FastAPI(
         title="NIDS v2.1 (Deep-DFC Hybrid Cascade + Zeek)",
-        version="2.1.1",
+        version=NIDS_VERSION,
         description="基于可微深度模糊原型 (Deep-DFC)、级联树/神经网络与 Split Conformal 拒识的入侵检测服务",
         lifespan=_lifespan,
     )
@@ -312,7 +339,7 @@ def create_app(
         det = detector_box["instance"]
         return {
             "status": "ok" if det is not None else "model_not_loaded",
-            "version": "2.1.1",
+            "version": NIDS_VERSION,
             "auth_required": bool(configured_key),
             "engine_version": det.engine_version if det else "none",
             "architecture": det.meta.get("architecture", "AFCM-MoE") if det else "none",

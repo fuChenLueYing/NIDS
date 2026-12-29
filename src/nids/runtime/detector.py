@@ -112,9 +112,251 @@ class DetectionResult:
         }
 
 
-def is_complete_checkpoint(directory: str | Path) -> bool:
-    """检查模型目录是否同时包含元数据与推理所需的模型权重文件（兼容干净克隆场景）。"""
+CHECKPOINT_CHECKSUM_FILENAME = "checkpoint_sha256.json"
+CHECKPOINT_CHECKSUM_SCHEMA_VERSION = "1.0"
+_CHECKPOINT_HASHED_FILES = (
+    "model_meta.json",
+    "preprocessor.json",
+    "meta_fusion.json",
+    "gbdt_meta.json",
+    "stage0_meta.json",
+    "conformal.json",
+    "drift_baseline.json",
+    "stage0_lgbm.txt",
+    "lgbm_multiclass.txt",
+    "catboost_multiclass.cbm",
+    "deep_dfc.onnx",
+    "deep_dfc.onnx.data",
+    "deep_dfc.pt",
+    "nids_afcm_moe.onnx",
+    "nids_afcm_moe.onnx.data",
+    "afcm_moe.pt",
+)
+_V2_REQUIRED_MANIFEST_FILES = (
+    "model_meta.json",
+    "preprocessor.json",
+    "meta_fusion.json",
+    "gbdt_meta.json",
+    "stage0_meta.json",
+    "stage0_lgbm.txt",
+    "lgbm_multiclass.txt",
+)
+_V2_NEURAL_BACKEND_FILES = ("deep_dfc.onnx", "deep_dfc.pt")
+_V1_NEURAL_BACKEND_FILES = ("nids_afcm_moe.onnx", "afcm_moe.pt")
+_OPTIONAL_ALT_BACKEND_FILES = {
+    "deep_dfc.pt",
+    "deep_dfc.onnx",
+    "deep_dfc.onnx.data",
+    "afcm_moe.pt",
+    "nids_afcm_moe.onnx",
+    "nids_afcm_moe.onnx.data",
+}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_single_file_entry(ckpt: Path, fname: str, expected: Any) -> None:
+    """校验单条清单记录的文件名安全性、字节长度与 SHA-256 哈希。"""
+    if not isinstance(expected, dict):
+        raise ValueError(f"检查点校验清单条目 {fname!r} 格式无效（需为对象）。")
+    if Path(fname).name != fname or fname in (".", ".."):
+        raise ValueError(f"检查点校验清单包含非法路径项: {fname!r}")
+    if "size_bytes" not in expected or "sha256" not in expected:
+        raise ValueError(f"检查点校验清单条目 {fname!r} 缺少 size_bytes 或 sha256。")
+    fp = ckpt / fname
+    if not fp.is_file():
+        raise ValueError(f"检查点完整性校验失败：清单要求的权重/元数据文件缺失 ({fname})。")
+    exp_size = int(expected["size_bytes"])
+    exp_hash = str(expected["sha256"]).lower()
+    if len(exp_hash) != 64 or any(c not in "0123456789abcdef" for c in exp_hash):
+        raise ValueError(f"检查点校验清单条目 {fname!r} 的 sha256 格式非法。")
+    actual_size = int(fp.stat().st_size)
+    actual_hash = _sha256_file(fp)
+    if actual_size != exp_size or actual_hash != exp_hash:
+        raise ValueError(
+            f"检查点完整性校验失败：{fname} 哈希或字节长度不匹配"
+            f"（期望 size={exp_size}, sha256={exp_hash[:16]}...；"
+            f"实际 size={actual_size}, sha256={actual_hash[:16]}...），已拒绝加载。"
+        )
+
+
+def write_checkpoint_checksums(
+    directory: str | Path,
+    output_path: str | Path | None = None,
+) -> Path:
+    """为检查点目录中已存在的模型与元数据文件生成 SHA-256 完整性清单。
+
+    安全提示：默认写入检查点目录内的 `checkpoint_sha256.json`；生产高安全部署建议传入独立的
+    只读外部路径 `output_path`，并在启动时通过 `--checksum-manifest` 指定该外部受保护清单。
+    """
     ckpt = Path(directory)
+    files_manifest: dict[str, dict[str, Any]] = {}
+    for fname in _CHECKPOINT_HASHED_FILES:
+        fp = ckpt / fname
+        if fp.is_file():
+            files_manifest[fname] = {
+                "size_bytes": int(fp.stat().st_size),
+                "sha256": _sha256_file(fp),
+            }
+    payload = {
+        "schema_version": CHECKPOINT_CHECKSUM_SCHEMA_VERSION,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "files": files_manifest,
+    }
+    out = Path(output_path) if output_path is not None else (ckpt / CHECKPOINT_CHECKSUM_FILENAME)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+def verify_checkpoint_checksums(
+    directory: str | Path,
+    require_manifest: bool = False,
+    manifest_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """在解析任何 ONNX/PyTorch/LightGBM/CatBoost 文件前校验检查点 SHA-256 清单与完整覆盖范围。
+
+    强约束：
+      1. 严格校验 `schema_version == "1.0"`；
+      2. 必须先验证 `model_meta.json` 哈希后再解析其 `engine_version`；
+      3. 清单必须覆盖当前引擎的全部核心文件、至少一个有效神经后端，以及磁盘上实际存在的全部
+         模型与元数据文件（防止通过仅含单文件的残缺清单绕过权重校验）；
+      4. 支持通过 `manifest_path` 读取目录外只读受保护清单（不能仅依赖可写目录内同名 JSON 单独证明可信性）。
+    """
+    ckpt = Path(directory)
+    resolved_manifest = (
+        Path(manifest_path) if manifest_path is not None else (ckpt / CHECKPOINT_CHECKSUM_FILENAME)
+    )
+    strict = bool(require_manifest or manifest_path is not None)
+    if not resolved_manifest.is_file():
+        if strict:
+            raise FileNotFoundError(
+                f"检查点完整性校验失败：未找到校验清单 {resolved_manifest}。"
+                "请使用可信构建来源的外部只读清单（--checksum-manifest）或检查点目录清单。"
+            )
+        return {"status": "no_manifest", "verified_files": 0, "manifest_source": None}
+
+    try:
+        payload = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("清单根节点必须为 JSON 对象")
+        schema_ver = payload.get("schema_version")
+        if schema_ver != CHECKPOINT_CHECKSUM_SCHEMA_VERSION:
+            raise ValueError(
+                f"schema_version={schema_ver!r} 非法（要求 {CHECKPOINT_CHECKSUM_SCHEMA_VERSION!r}）"
+            )
+        files_map = payload.get("files")
+        if not isinstance(files_map, dict) or not files_map:
+            raise ValueError("files 清单为空或格式无效")
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"检查点校验清单 {resolved_manifest} 解析或格式校验失败: {exc}") from exc
+
+    # 1. 先校验 model_meta.json 哈希，再读取其内容确定引擎版本与必需覆盖集
+    if "model_meta.json" not in files_map:
+        raise ValueError("检查点校验清单不完整：缺少必需项 'model_meta.json'。")
+    _verify_single_file_entry(ckpt, "model_meta.json", files_map["model_meta.json"])
+
+    try:
+        meta = json.loads((ckpt / "model_meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"检查点 model_meta.json 解析失败: {exc}") from exc
+
+    engine_ver = str(meta.get("engine_version", "1.0"))
+
+    # 2. 校验清单必须覆盖磁盘上存在的全部受控模型与元数据文件（拦截残缺清单绕过）
+    present_tracked = {
+        fname for fname in _CHECKPOINT_HASHED_FILES if (ckpt / fname).is_file()
+    }
+    uncovered = sorted(present_tracked - set(files_map.keys()))
+    if uncovered:
+        raise ValueError(
+            f"检查点校验清单不完整：未覆盖目录中已存在的模型/元数据文件 {uncovered}，已拒绝加载。"
+        )
+
+    # 3. 校验清单必须覆盖当前引擎必需文件集及至少一个神经后端权重
+    if engine_ver.startswith("2."):
+        missing_req = [f for f in _V2_REQUIRED_MANIFEST_FILES if f not in files_map]
+        if missing_req:
+            raise ValueError(
+                f"检查点校验清单不完整：v2.x 引擎缺少必需覆盖项 {missing_req}。"
+            )
+        if not any(f in files_map for f in _V2_NEURAL_BACKEND_FILES):
+            raise ValueError(
+                "检查点校验清单不完整：v2.x 引擎必须至少覆盖 deep_dfc.onnx 或 deep_dfc.pt。"
+            )
+    else:
+        if not any(f in files_map for f in _V1_NEURAL_BACKEND_FILES):
+            raise ValueError(
+                "检查点校验清单不完整：v1.0 引擎必须至少覆盖 nids_afcm_moe.onnx 或 afcm_moe.pt。"
+            )
+
+    # 4. 逐项验证全部文件大小与 SHA-256（在任何 ONNX/LightGBM/PyTorch 解析之前完成）
+    verified = 1  # model_meta.json 已完成校验
+    skipped_optional: list[str] = []
+    verified_names: set[str] = {"model_meta.json"}
+    for fname, expected in files_map.items():
+        if fname == "model_meta.json":
+            continue
+        fp = ckpt / fname
+        if not fp.is_file():
+            if not strict and fname in _OPTIONAL_ALT_BACKEND_FILES:
+                logger.warning(
+                    "检查点校验提示：可选替代后端文件 %s 缺失（按精简部署跳过；严格模式请启用 --verify-checksum 并重新生成清单）。",
+                    fname,
+                )
+                skipped_optional.append(fname)
+                continue
+            raise ValueError(f"检查点完整性校验失败：清单要求的权重/元数据文件缺失 ({fname})。")
+        _verify_single_file_entry(ckpt, fname, expected)
+        verified += 1
+        verified_names.add(fname)
+
+    # 确保跳过可选替代后端后，至少仍有一个已验证的神经权重文件存在于磁盘
+    neural_candidates = (
+        _V2_NEURAL_BACKEND_FILES if engine_ver.startswith("2.") else _V1_NEURAL_BACKEND_FILES
+    )
+    if not any(f in verified_names for f in neural_candidates):
+        raise ValueError(
+            f"检查点完整性校验失败：没有任何已通过校验的神经权重文件存在于磁盘（需要 {neural_candidates} 之一）。"
+        )
+
+    return {
+        "status": "verified_partial" if skipped_optional else "verified",
+        "verified_files": verified,
+        "skipped_optional_files": skipped_optional,
+        "manifest_source": "external" if manifest_path is not None else "in_directory",
+    }
+
+
+def is_complete_checkpoint(
+    directory: str | Path,
+    verify_checksum: bool = False,
+    manifest_path: str | Path | None = None,
+) -> bool:
+    """检查模型目录是否包含元数据与推理所需权重文件；若存在校验清单则先校验哈希再解析 ONNX。"""
+    ckpt = Path(directory)
+    has_manifest = (
+        manifest_path is not None
+        or verify_checksum
+        or (ckpt / CHECKPOINT_CHECKSUM_FILENAME).is_file()
+    )
+    # 严格顺序：在执行 onnx.load_model() 或任何模型解析前先完成 SHA-256 校验
+    if has_manifest:
+        verify_checkpoint_checksums(
+            ckpt,
+            require_manifest=verify_checksum,
+            manifest_path=manifest_path,
+        )
+
     meta_path = ckpt / "model_meta.json"
     if not meta_path.is_file():
         return False
@@ -137,130 +379,6 @@ def is_complete_checkpoint(directory: str | Path) -> bool:
     ).is_file()
 
 
-CHECKPOINT_CHECKSUM_FILENAME = "checkpoint_sha256.json"
-_CHECKPOINT_HASHED_FILES = (
-    "model_meta.json",
-    "preprocessor.json",
-    "meta_fusion.json",
-    "gbdt_meta.json",
-    "stage0_meta.json",
-    "conformal.json",
-    "drift_baseline.json",
-    "stage0_lgbm.txt",
-    "lgbm_multiclass.txt",
-    "catboost_multiclass.cbm",
-    "deep_dfc.onnx",
-    "deep_dfc.onnx.data",
-    "deep_dfc.pt",
-    "nids_afcm_moe.onnx",
-    "nids_afcm_moe.onnx.data",
-    "afcm_moe.pt",
-)
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def write_checkpoint_checksums(directory: str | Path) -> Path:
-    """为检查点目录中已存在的模型与元数据文件生成 SHA-256 完整性清单（checkpoint_sha256.json）。"""
-    ckpt = Path(directory)
-    files_manifest: dict[str, dict[str, Any]] = {}
-    for fname in _CHECKPOINT_HASHED_FILES:
-        fp = ckpt / fname
-        if fp.is_file():
-            files_manifest[fname] = {
-                "size_bytes": int(fp.stat().st_size),
-                "sha256": _sha256_file(fp),
-            }
-    payload = {
-        "schema_version": "1.0",
-        "generated_at": datetime.now(UTC).isoformat(),
-        "files": files_manifest,
-    }
-    out = ckpt / CHECKPOINT_CHECKSUM_FILENAME
-    out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    return out
-
-
-def verify_checkpoint_checksums(
-    directory: str | Path,
-    require_manifest: bool = False,
-) -> dict[str, Any]:
-    """在加载 LightGBM/CatBoost/ONNX/PyTorch 权重前校验检查点 SHA-256 清单，拦截篡改或损坏文件。
-
-    安全边界说明：
-      LightGBM 文本模型解析与 TreeSHAP 依赖可信本地检查点。若目录中存在 `checkpoint_sha256.json`，
-      本函数会在任何权重文件被解析前完成 SHA-256 与文件大小比对；若 `require_manifest=True`
-      且清单缺失则直接拒绝加载。
-    """
-    ckpt = Path(directory)
-    manifest_path = ckpt / CHECKPOINT_CHECKSUM_FILENAME
-    if not manifest_path.is_file():
-        if require_manifest:
-            raise FileNotFoundError(
-                f"检查点完整性校验失败：{ckpt} 缺少 {CHECKPOINT_CHECKSUM_FILENAME} 清单。"
-                "请使用可信来源检查点，或通过 write_checkpoint_checksums() 生成校验清单。"
-            )
-        return {"status": "no_manifest", "verified_files": 0}
-
-    try:
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-        files_map = payload.get("files")
-        if not isinstance(files_map, dict) or not files_map:
-            raise ValueError("files 清单为空或格式无效")
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        raise ValueError(f"检查点校验清单 {manifest_path} 解析失败: {exc}") from exc
-
-    _optional_alt_backend = {
-        "deep_dfc.pt",
-        "deep_dfc.onnx",
-        "deep_dfc.onnx.data",
-        "afcm_moe.pt",
-        "nids_afcm_moe.onnx",
-        "nids_afcm_moe.onnx.data",
-    }
-    verified = 0
-    skipped_optional: list[str] = []
-    for fname, expected in files_map.items():
-        if Path(fname).name != fname:
-            raise ValueError(f"检查点校验清单包含非法路径项: {fname!r}")
-        fp = ckpt / fname
-        if not fp.is_file():
-            if not require_manifest and fname in _optional_alt_backend:
-                logger.warning(
-                    "检查点校验提示：可选替代后端文件 %s 缺失（按精简部署跳过；严格模式请启用 --verify-checksum 并重新生成清单）。",
-                    fname,
-                )
-                skipped_optional.append(fname)
-                continue
-            raise ValueError(f"检查点完整性校验失败：清单要求的权重/元数据文件缺失 ({fname})。")
-        exp_size = int(expected["size_bytes"])
-        exp_hash = str(expected["sha256"]).lower()
-        actual_size = int(fp.stat().st_size)
-        actual_hash = _sha256_file(fp)
-        if actual_size != exp_size or actual_hash != exp_hash:
-            raise ValueError(
-                f"检查点完整性校验失败：{fname} 哈希或字节长度不匹配"
-                f"（期望 size={exp_size}, sha256={exp_hash[:16]}...；"
-                f"实际 size={actual_size}, sha256={actual_hash[:16]}...），已拒绝加载。"
-            )
-        verified += 1
-
-    return {
-        "status": "verified_partial" if skipped_optional else "verified",
-        "verified_files": verified,
-        "skipped_optional_files": skipped_optional,
-    }
-
-
 class RealtimeNidsDetector:
     """支持 Zeek JSON 实时流输入的端到端检测引擎（自动识别 v2.x Deep-DFC 与 v1.0 AFCM-MoE）。"""
 
@@ -273,6 +391,7 @@ class RealtimeNidsDetector:
         enable_ema_adaptation: bool = False,
         enable_treeshap: bool = True,
         verify_checksum: bool = False,
+        checksum_manifest: str | Path | None = None,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.alert_confidence_threshold = alert_confidence_threshold
@@ -282,7 +401,9 @@ class RealtimeNidsDetector:
 
         # 在解析任何 LightGBM/CatBoost/ONNX/PyTorch 模型文件前先执行 SHA-256 完整性校验
         self.checkpoint_integrity: dict[str, Any] = verify_checkpoint_checksums(
-            self.model_dir, require_manifest=verify_checksum
+            self.model_dir,
+            require_manifest=verify_checksum,
+            manifest_path=checksum_manifest,
         )
 
         self.meta = json.loads((self.model_dir / "model_meta.json").read_text(encoding="utf-8"))

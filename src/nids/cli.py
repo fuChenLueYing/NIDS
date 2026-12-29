@@ -24,7 +24,12 @@ from nids.datasets import (
 )
 from nids.evaluation import run_full_benchmark_suite
 from nids.runtime.api import create_app
-from nids.runtime.detector import RealtimeNidsDetector, is_complete_checkpoint
+from nids.runtime.detector import (
+    CHECKPOINT_CHECKSUM_FILENAME,
+    RealtimeNidsDetector,
+    is_complete_checkpoint,
+    verify_checkpoint_checksums,
+)
 from nids.runtime.stream import replay_zeek_jsonl
 from nids.training import AfcmMoeTrainer, DeepDfcCascadeTrainer
 
@@ -200,11 +205,33 @@ def replay(
         False,
         "--verify-checksum",
         envvar="NIDS_VERIFY_CHECKPOINT_MANIFEST",
-        help="强制要求检查点目录存在并通过 checkpoint_sha256.json 完整性校验",
+        help="强制要求检查点通过 SHA-256 完整性校验（默认检查目录内 checkpoint_sha256.json）",
+    ),
+    checksum_manifest: str | None = typer.Option(
+        None,
+        "--checksum-manifest",
+        envvar="NIDS_CHECKPOINT_MANIFEST",
+        help="可选：外部受保护只读 SHA-256 校验清单路径（指定后强制启用严格校验）",
     ),
 ) -> None:
     """回放 Zeek JSONL 流量日志并生成含 TreeSHAP 与 MITRE ATT&CK 的 ECS 威胁告警。"""
-    if not is_complete_checkpoint(model_dir):
+    ckpt = Path(model_dir)
+    if verify_checksum or checksum_manifest is not None or (ckpt / CHECKPOINT_CHECKSUM_FILENAME).is_file():
+        try:
+            verify_checkpoint_checksums(
+                ckpt,
+                require_manifest=verify_checksum,
+                manifest_path=checksum_manifest,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            console.print(f"[bold red][SECURITY ERROR] {exc}[/bold red]")
+            raise typer.Exit(code=2) from exc
+
+    if not is_complete_checkpoint(
+        ckpt,
+        verify_checksum=verify_checksum,
+        manifest_path=checksum_manifest,
+    ):
         raise typer.BadParameter(
             f"目录 '{model_dir}' 缺少模型权重文件（Git 仓库不打包二进制权重）。"
             "请先运行 `nids train --dataset synthetic --save-dir artifacts/checkpoints/demo` "
@@ -215,7 +242,11 @@ def replay(
         write_sample_zeek_jsonl(src, num_records=500)
         console.print(f"[cyan]已生成仿真 Zeek 日志: {src}[/cyan]")
 
-    detector = RealtimeNidsDetector(model_dir, verify_checksum=verify_checksum)
+    detector = RealtimeNidsDetector(
+        ckpt,
+        verify_checksum=verify_checksum,
+        checksum_manifest=checksum_manifest,
+    )
     summary = replay_zeek_jsonl(detector, input_path=src, alert_log_path=alert_log)
     console.print_json(json.dumps(summary, ensure_ascii=False))
 
@@ -256,8 +287,13 @@ def benchmark(
             sampling_mode=mode,
             eval_only=eval_only,
         )
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         console.print(f"[bold red][BENCHMARK ERROR] {exc}[/bold red]")
+        if isinstance(exc, ValueError):
+            console.print(
+                "[yellow][HINT] 若由旧版缓存或参数不匹配的 NPZ 缓存触发，请删除 --cache-dir 下对应 .npz "
+                "缓存文件（或改用新目录）后重新运行 `nids benchmark` 重建缓存。[/yellow]"
+            )
         raise typer.Exit(code=2) from exc
     console.print(f"[bold green]完整基准与压测结果已写入: {output_json}[/bold green]")
 
@@ -298,7 +334,13 @@ def serve(
         False,
         "--verify-checksum",
         envvar="NIDS_VERIFY_CHECKPOINT_MANIFEST",
-        help="强制要求检查点目录存在并通过 checkpoint_sha256.json 完整性校验",
+        help="强制要求检查点通过 SHA-256 完整性校验（默认检查目录内 checkpoint_sha256.json）",
+    ),
+    checksum_manifest: str | None = typer.Option(
+        None,
+        "--checksum-manifest",
+        envvar="NIDS_CHECKPOINT_MANIFEST",
+        help="可选：外部受保护只读 SHA-256 校验清单路径（指定后强制启用严格校验）",
     ),
 ) -> None:
     """启动 FastAPI 入侵检测 API 与 Web 监控看板。"""
@@ -314,19 +356,36 @@ def serve(
             "[bold yellow][SECURITY WARNING] 已通过 --allow-insecure-no-auth 允许无认证非本地监听，"
             "切勿暴露至不可信网络。[/bold yellow]"
         )
-    if not is_complete_checkpoint(model_dir):
+    ckpt = Path(model_dir)
+    if verify_checksum or checksum_manifest is not None or (ckpt / CHECKPOINT_CHECKSUM_FILENAME).is_file():
+        try:
+            verify_checkpoint_checksums(
+                ckpt,
+                require_manifest=verify_checksum,
+                manifest_path=checksum_manifest,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            console.print(f"[bold red][SECURITY ERROR] {exc}[/bold red]")
+            raise typer.Exit(code=2) from exc
+
+    if not is_complete_checkpoint(
+        ckpt,
+        verify_checksum=verify_checksum,
+        manifest_path=checksum_manifest,
+    ):
         console.print(
             f"[bold yellow][NOTICE] 检查点目录 '{model_dir}' 缺少模型权重文件，"
             "服务将以 model_not_loaded 状态启动。请先执行 `nids train` 生成权重。[/bold yellow]"
         )
     origins = [o.strip() for o in allowed_origins.split(",") if o.strip()]
     api_app = create_app(
-        model_dir=model_dir,
+        model_dir=ckpt,
         alert_log_path=alert_log,
         api_key=api_key,
         allowed_origins=origins,
         zeek_log_path=zeek_log,
         verify_checkpoint_checksum=verify_checksum,
+        checksum_manifest=checksum_manifest,
     )
     console.print(f"[bold green]NIDS Web 服务已启动: http://{host}:{port}[/bold green]")
     uvicorn.run(api_app, host=host, port=port, log_level="info")

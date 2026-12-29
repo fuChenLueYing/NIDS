@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=cpp-builder /src/build/nids-core /usr/local/bin/nids-core
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY configs ./configs
 COPY src ./src
 COPY zeek ./zeek

@@ -22,6 +22,7 @@ import numpy as np
 import torch
 from scipy.optimize import minimize, minimize_scalar
 
+from nids import __version__ as NIDS_VERSION
 from nids.features.preprocessor import FlowFeaturePreprocessor
 from nids.features.schema import CANONICAL_CLASSES
 from nids.models.deep_dfc import EmaUpdateReport
@@ -567,7 +568,7 @@ class DeepDfcHybridCascade:
         )
         meta: dict[str, Any] = {
             "engine_version": "2.0",
-            "version": "2.1.1",
+            "version": NIDS_VERSION,
             "architecture": "Deep-DFC Hybrid Cascade",
             "class_names": self.class_names,
             "num_classes": self.num_classes,

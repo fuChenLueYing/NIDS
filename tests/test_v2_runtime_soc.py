@@ -435,9 +435,10 @@ def test_single_file_onnx_missing_sidecar_fallback_and_onnx_only_ema_guard(
         atol=1e-5,
     )
 
-    # 2. 构造外部权重版 .onnx + .onnx.data 后删除 .onnx.data：验证完整性检测与 PyTorch 回退
+    # 2. 构造无校验清单的旧版外部权重 .onnx + .onnx.data 后删除 .onnx.data：验证完整性检测与 PyTorch 回退
     sidecar_dir = tmp_path / "ckpt_broken_sidecar"
     shutil.copytree(ckpt_dir, sidecar_dir)
+    (sidecar_dir / "checkpoint_sha256.json").unlink(missing_ok=True)
     ext_model = onnx.load_model(str(sidecar_dir / "deep_dfc.onnx"))
     convert_model_to_external_data(
         ext_model,
@@ -687,36 +688,123 @@ def test_default_yaml_matches_code_defaults_and_cli_runs_outside_repo(
 
 def test_checkpoint_sha256_manifest_written_verified_and_blocks_tampering(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验收：训练自动生成 checkpoint_sha256.json，加载前拦截篡改模型文件，strict 模式下缺失清单直接拒绝。"""
+    """验收：解析前校验顺序（先哈希再 ONNX）、schema/全文件覆盖校验、外部只读清单与防篡改拦截。"""
+    import onnx
+
+    import nids.runtime.api as api_mod
+    import nids.runtime.detector as det_mod
+    from nids.runtime.detector import write_checkpoint_checksums
+
     ckpt_dir, _ = _train_tiny_v2_ckpt(tmp_path / "ckpt_checksum", seed=77)
     manifest_path = ckpt_dir / "checkpoint_sha256.json"
     assert manifest_path.is_file()
 
-    # 1. 完整检查点开启 verify_checksum=True 正常加载且 /api/health 报告 verified
-    det = RealtimeNidsDetector(ckpt_dir, verify_checksum=True)
-    assert det.checkpoint_integrity["status"] == "verified"
-    assert det.checkpoint_integrity["verified_files"] >= 6
+    # 1. 验证真实调用顺序严格为 checksum_called -> onnx_loaded（绝不先解析 ONNX 再验哈希）
+    events: list[str] = []
+    orig_verify = det_mod.verify_checkpoint_checksums
+    orig_onnx_load = onnx.load_model
+
+    def _spy_verify(*args: object, **kwargs: object) -> dict[str, object]:
+        events.append("checksum_called")
+        return orig_verify(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_onnx_load(*args: object, **kwargs: object) -> object:
+        events.append("onnx_loaded")
+        return orig_onnx_load(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(det_mod, "verify_checkpoint_checksums", _spy_verify)
+    monkeypatch.setattr(api_mod, "verify_checkpoint_checksums", _spy_verify)
+    monkeypatch.setattr(onnx, "load_model", _spy_onnx_load)
 
     app = create_app(
         model_dir=ckpt_dir,
         alert_log_path=tmp_path / "alerts.jsonl",
         verify_checkpoint_checksum=True,
     )
+    assert events and events[0] == "checksum_called"
+    assert "onnx_loaded" in events
+    assert events.index("checksum_called") < events.index("onnx_loaded")
+
     client = TestClient(app)
     health = client.get("/api/health").json()
     assert health["checkpoint_integrity"]["status"] == "verified"
+    assert health["checkpoint_integrity"]["manifest_source"] == "in_directory"
 
-    # 2. 篡改 lgbm_multiclass.txt 中 1 字节，必须在解析 LightGBM / TreeSHAP 前直接拦截
+    # 2. 篡改 deep_dfc.onnx 时，必须在 onnx.load_model() 被调用之前就拦截（onnx_loaded 次数为 0）
+    onnx_file = ckpt_dir / "deep_dfc.onnx"
+    orig_onnx_bytes = onnx_file.read_bytes()
+    onnx_file.write_bytes(orig_onnx_bytes + b"tampered")
+    events.clear()
+    with pytest.raises(ValueError, match="完整性校验失败"):
+        create_app(model_dir=ckpt_dir, alert_log_path=tmp_path / "t.jsonl")
+    assert events == ["checksum_called"]  # onnx_loaded 绝不能出现！
+
+    events.clear()
+    res_replay = CliRunner().invoke(
+        cli_app,
+        [
+            "replay",
+            "--input-file",
+            str(tmp_path / "dummy.jsonl"),
+            "--model-dir",
+            str(ckpt_dir),
+            "--generate-demo",
+        ],
+    )
+    assert res_replay.exit_code == 2
+    assert "SECURITY ERROR" in res_replay.output
+    assert "onnx_loaded" not in events
+    onnx_file.write_bytes(orig_onnx_bytes)
+
+    # 还原 spy，测试恶意残缺清单与非法 schema_version 拦截
+    monkeypatch.setattr(det_mod, "verify_checkpoint_checksums", orig_verify)
+    monkeypatch.setattr(api_mod, "verify_checkpoint_checksums", orig_verify)
+    monkeypatch.setattr(onnx, "load_model", orig_onnx_load)
+
+    orig_manifest_text = manifest_path.read_text(encoding="utf-8")
+    parsed_manifest = json.loads(orig_manifest_text)
+
+    # 3a. 非法 schema_version="bogus" 必须报错
+    bogus_schema = dict(parsed_manifest)
+    bogus_schema["schema_version"] = "bogus"
+    manifest_path.write_text(json.dumps(bogus_schema), encoding="utf-8")
+    with pytest.raises(ValueError, match="schema_version"):
+        RealtimeNidsDetector(ckpt_dir, verify_checksum=True)
+
+    # 3b. 仅包含 model_meta.json 的残缺清单必须被拒绝（未覆盖 lgbm/onnx/pt 等权重文件）
+    partial_manifest = {
+        "schema_version": "1.0",
+        "files": {"model_meta.json": parsed_manifest["files"]["model_meta.json"]},
+    }
+    manifest_path.write_text(json.dumps(partial_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="不完整"):
+        RealtimeNidsDetector(ckpt_dir, verify_checksum=True)
+
+    # 4. 篡改 lgbm_multiclass.txt 1 字节同样在解析前拦截
+    manifest_path.write_text(orig_manifest_text, encoding="utf-8")
     lgbm_file = ckpt_dir / "lgbm_multiclass.txt"
-    orig_bytes = lgbm_file.read_bytes()
-    lgbm_file.write_bytes(orig_bytes + b"\n# tampered\n")
+    orig_lgbm_bytes = lgbm_file.read_bytes()
+    lgbm_file.write_bytes(orig_lgbm_bytes + b"\n# tampered\n")
     with pytest.raises(ValueError, match="完整性校验失败"):
         RealtimeNidsDetector(ckpt_dir, verify_checksum=False)
-    lgbm_file.write_bytes(orig_bytes)
+    lgbm_file.write_bytes(orig_lgbm_bytes)
 
-    # 3. 删除清单：strict 模式报错，默认模式允许加载旧检查点并标记 no_manifest
+    # 5. 支持位于检查点目录外的外部受保护只读清单 (--checksum-manifest)
     manifest_path.unlink()
+    ext_manifest = tmp_path / "external_trusted_manifest.json"
+    write_checkpoint_checksums(ckpt_dir, output_path=ext_manifest)
+    app_ext = create_app(
+        model_dir=ckpt_dir,
+        alert_log_path=tmp_path / "ext_alerts.jsonl",
+        checksum_manifest=ext_manifest,
+    )
+    ext_health = TestClient(app_ext).get("/api/health").json()
+    assert ext_health["checkpoint_integrity"]["status"] == "verified"
+    assert ext_health["checkpoint_integrity"]["manifest_source"] == "external"
+
+    # 6. 无清单时：strict 模式拒绝，默认模式允许加载旧检查点并标记 no_manifest
     with pytest.raises(FileNotFoundError, match="checkpoint_sha256.json"):
         RealtimeNidsDetector(ckpt_dir, verify_checksum=True)
     det_legacy = RealtimeNidsDetector(ckpt_dir, verify_checksum=False)

@@ -1,6 +1,6 @@
-# NIDS v2.1 与 v1.0 对比分析（`v2.1.1`）
+# NIDS v2.1 与 v1.0 对比分析（`v2.1.2`）
 
-本文档对比 **NIDS v2.1（`Deep-DFC Hybrid Cascade`，`v2.1.1` 沿用 `v2.1.0` 重训权重）** 与 **NIDS v1.0（`AFCM-MoE`，现已暂停进一步维护）** 的实现差异，并列示 `v2.1.0` 实测数据与历史 `v1.0` 参考值。
+本文档对比 **NIDS v2.1（`Deep-DFC Hybrid Cascade`，`v2.1.1`/`v2.1.2` 沿用 `v2.1.0` 重训权重）** 与 **NIDS v1.0（`AFCM-MoE`，现已暂停进一步维护）** 的实现差异，并列示 `v2.1.0` 实测数据与历史 `v1.0` 参考值。
 
 > **说明**：文中所有指标均为本机环境在离线公开数据集（其中 CIC 系列为配额抽样子集）上的**测试中数据**，原始记录见 [benchmark_results_v2.json](../artifacts/benchmark_results_v2.json)（v1.0 早期 52 维历史记录见 [benchmark_results.json](../artifacts/benchmark_results.json)）。由于 `v1.0` 已暂停维护，下表中的 `v1.0` 数值作为**历史 v1.0 参考值**保留（其中 UNSW 测试集与 v2.1 SHA-256 完全一致；CIC 系列 v2.1 启用了跨 chunk 10 秒尾部特征而历史 v1.0 沿用旧特征批处理）。
 

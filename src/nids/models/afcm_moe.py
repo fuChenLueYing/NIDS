@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from nids import __version__ as NIDS_VERSION
 from nids.models.afcm import AfcmClusterer, AfcmLayer
 from nids.models.experts import SEResTabularExpert
 from nids.models.fusion import FuzzyGatedMetaFusion
@@ -150,7 +151,7 @@ class AfcmMoeModel(nn.Module):
 
         meta = {
             "engine_version": "1.0",
-            "version": "2.1.1",
+            "version": NIDS_VERSION,
             "arch_config": self.arch_config,
             "class_names": class_names,
             "feature_names": feature_names,

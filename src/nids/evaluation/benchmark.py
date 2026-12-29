@@ -464,9 +464,17 @@ def _validate_and_restore_cache_provenance(
     cache_path: Path,
     expected_mode: str,
     required_keys: tuple[str, ...],
+    expected_params: dict[str, Any],
     require_zips: bool = True,
+    allow_param_mismatch: bool = False,
 ) -> dict[str, Any]:
-    """严格校验 NPZ 缓存自带的 provenance 清单，禁止从当前原始目录推断或静默补齐。"""
+    """严格校验 NPZ 缓存自带的 provenance 元数据，禁止从当前目录推断来源并拦截参数漂移。
+
+    透明性说明：
+      本校验仅验证 NPZ 内自报 provenance 元数据的 schema、行数与参数一致性，不会重新计算
+      多 GB 原始归档的 SHA-256；因此命中缓存时标注为 `schema_validated_npz_cache`
+      （`raw_archives_rehashed=False`），以区别于直接扫描原始归档的 `live_scan`。
+    """
     prov = bundle.provenance
     if not isinstance(prov, dict) or not prov:
         raise ValueError(
@@ -533,17 +541,49 @@ def _validate_and_restore_cache_provenance(
                 f"source_archives 文件名 {archive_names} 不一致。"
             )
 
+    cached_params = {k: prov.get(k) for k in expected_params}
+    mismatches = {
+        k: {"requested": expected_params[k], "cached": cached_params[k]}
+        for k in expected_params
+        if cached_params[k] != expected_params[k]
+    }
+    if mismatches and not allow_param_mismatch:
+        raise ValueError(
+            f"缓存抽样参数不匹配 ({dataset_key}): {cache_path} 记录的参数与本次请求不一致 "
+            f"{mismatches}。为避免静默忽略调用方配置，已拒绝复用该缓存；"
+            "请传入与缓存一致的参数，或删除旧缓存后重新构建。"
+        )
+
     restored = dict(prov)
     restored["loaded_from_cache"] = True
-    restored["provenance_source"] = "verified_npz_cache"
+    restored["provenance_source"] = "schema_validated_npz_cache"
+    restored["raw_archives_rehashed"] = False
+    restored["requested_params"] = dict(expected_params)
+    restored["cached_params"] = cached_params
     return restored
 
 
 def _detect_git_short_sha() -> str | None:
-    """尽力读取当前 Git 短提交哈希（在仓库外运行或未安装 git 时安全返回 None）。"""
+    """仅当源码位于 NIDS 自身 Git 仓库内时读取短提交哈希，绝不误读调用方当前目录的其他仓库。"""
+    repo_root = Path(__file__).resolve().parents[3]
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
     try:
+        if 'name = "modern-nids"' not in pyproject.read_text(encoding="utf-8"):
+            return None
+        toplevel = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if not toplevel or Path(toplevel).resolve() != repo_root.resolve():
+            return None
         out = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=3,
@@ -559,23 +599,28 @@ def build_causal_dataset_bundles(
     seed: int = 42,
     sampling_mode: Literal["sample", "full"] = "sample",
     ddos_max_chunks: int | None = 12,
+    ddos_cap_train: int | None = 16000,
+    ddos_cap_test: int | None = 22857,
+    ids18_cap: int | None = 20000,
+    allow_cache_param_mismatch: bool = False,
 ) -> tuple[dict[str, DatasetBundle], dict[str, Any]]:
     """从原始三大数据集目录流式构建 76 维 DatasetBundle（显式记录配额抽样或全量模式配置）。
 
     缓存溯源约束：
       - 新建 NPZ 缓存时固定写入 schema_version、mode、seed、cap/chunk 上限以及原始文件的
         name/size_bytes/sha256_16 清单；
-      - 缓存命中时强制校验并恢复缓存内记录的全部参数与文件清单，严禁扫描当前目录反推归档来源；
+      - 缓存命中时强制校验元数据完整性与调用方参数一致性（默认拒绝参数不匹配的缓存，
+        同时在报告中分别记录 requested_params 与 cached_params），严禁扫描当前目录反推归档来源；
       - 缺少或损坏 provenance 的旧缓存将显式报错失效，拒绝静默补齐。
     """
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
     is_full = sampling_mode == "full"
-    ddos_cap_tr = None if is_full else 16000
-    ddos_cap_te = None if is_full else 22857
+    ddos_cap_tr = None if is_full else ddos_cap_train
+    ddos_cap_te = None if is_full else ddos_cap_test
     ddos_chunks = None if is_full else ddos_max_chunks
-    ids18_cap = None if is_full else 20000
+    eff_ids18_cap = None if is_full else ids18_cap
 
     sampling_meta: dict[str, Any] = {
         "mode": sampling_mode,
@@ -595,7 +640,9 @@ def build_causal_dataset_bundles(
             p_unsw,
             expected_mode="official_full_split",
             required_keys=("schema_version", "mode", "seed", "source_archives", "train_rows", "test_rows"),
+            expected_params={"seed": int(seed)},
             require_zips=False,
+            allow_param_mismatch=allow_cache_param_mismatch,
         )
     else:
         unsw_dir = data_root / "UNSW_NB15" if (data_root / "UNSW_NB15").exists() else data_root / "unsw_nb15"
@@ -644,7 +691,14 @@ def build_causal_dataset_bundles(
                 "train_rows",
                 "test_rows",
             ),
+            expected_params={
+                "seed": int(seed),
+                "per_raw_label_cap_train": ddos_cap_tr,
+                "per_raw_label_cap_test": ddos_cap_te,
+                "max_chunks_per_member": ddos_chunks,
+            },
             require_zips=True,
+            allow_param_mismatch=allow_cache_param_mismatch,
         )
     else:
         if (ddos_dir / "CSV-01-12.zip").exists() and (ddos_dir / "CSV-03-11.zip").exists():
@@ -738,7 +792,12 @@ def build_causal_dataset_bundles(
                 "train_rows",
                 "test_rows",
             ),
+            expected_params={
+                "seed": int(seed),
+                "per_raw_label_cap": eff_ids18_cap,
+            },
             require_zips=True,
+            allow_param_mismatch=allow_cache_param_mismatch,
         )
     else:
         zips = sorted(ids18_dir.glob("*.zip"))
@@ -757,8 +816,8 @@ def build_causal_dataset_bundles(
             x_z, y_z, cnt_z, ts_z, mem_z = stream_sample_cic_zip_to_canonical(
                 zpath,
                 label_mapper=map_cicids2018_label,
-                per_raw_label_cap=ids18_cap,
-                per_member_benign_cap=ids18_cap,
+                per_raw_label_cap=eff_ids18_cap,
+                per_member_benign_cap=eff_ids18_cap,
                 seed=seed + z_idx,
                 return_metadata=True,
             )
@@ -792,7 +851,7 @@ def build_causal_dataset_bundles(
                 "seed": int(seed),
                 "zips_scanned": scanned_names,
                 "source_archives": _collect_file_manifest(zips),
-                "per_raw_label_cap": ids18_cap,
+                "per_raw_label_cap": eff_ids18_cap,
                 "raw_sampled_rows_before_embargo": int(len(y_all)),
                 "train_rows": int(len(y_tr18)),
                 "test_rows": int(len(y_te18)),
@@ -1095,7 +1154,7 @@ def run_full_benchmark_suite(
     if len(prov_sources) == 1:
         overall_prov_source = next(iter(prov_sources))
     else:
-        overall_prov_source = "mixed_live_and_verified_cache"
+        overall_prov_source = "mixed_live_and_schema_validated_cache"
 
     detected_ckpt_versions: set[str] = set()
     if eval_only or reuse_set:

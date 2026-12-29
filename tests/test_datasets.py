@@ -359,11 +359,11 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
             provenance=prov,
         )
 
-    def _valid_unsw_prov() -> dict[str, object]:
+    def _valid_unsw_prov(seed_val: int = 7) -> dict[str, object]:
         return {
             "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
             "mode": "official_full_split",
-            "seed": 42,
+            "seed": seed_val,
             "source_archives": [
                 {"name": "UNSW_NB15_training-set.csv", "size_bytes": 100, "sha256_16": "a" * 16},
                 {"name": "UNSW_NB15_testing-set.csv", "size_bytes": 50, "sha256_16": "b" * 16},
@@ -372,11 +372,13 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
             "test_rows": 8,
         }
 
-    def _valid_ddos_prov(cap_tr: int = 1, cap_te: int = 2, chunks: int = 1) -> dict[str, object]:
+    def _valid_ddos_prov(
+        cap_tr: int = 1, cap_te: int = 2, chunks: int = 1, seed_val: int = 7
+    ) -> dict[str, object]:
         return {
             "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
             "mode": "sample",
-            "seed": 7,
+            "seed": seed_val,
             "zips_scanned": ["CSV-01-12.zip", "CSV-03-11.zip"],
             "source_archives": [
                 {"name": "CSV-01-12.zip", "size_bytes": 200, "sha256_16": "c" * 16},
@@ -389,11 +391,11 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
             "test_rows": 8,
         }
 
-    def _valid_ids18_prov(cap: int = 500) -> dict[str, object]:
+    def _valid_ids18_prov(cap: int = 500, seed_val: int = 7) -> dict[str, object]:
         return {
             "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
             "mode": "sample",
-            "seed": 7,
+            "seed": seed_val,
             "zips_scanned": ["archive.zip"],
             "source_archives": [
                 {"name": "archive.zip", "size_bytes": 300, "sha256_16": "e" * 16},
@@ -403,36 +405,52 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
             "test_rows": 8,
         }
 
-    # 1. 构造带自定义配额 (1/2/1 与 500) 的完整缓存：即使本次传入默认参数 (16000/22857/12)，也必须恢复缓存内真实值
+    # 1. 构造带自定义配额 (seed=7, cap=1/2/1, ids18_cap=500) 的缓存：
+    #    1a) 传入不匹配的默认参数 (seed=42, 16000/22857/12) 默认必须报错，绝不静默忽略调用方请求
     cache_dir = tmp_path / "npz_cache"
     save_processed_bundle_npz(
-        _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov()),
+        _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov(seed_val=7)),
         cache_dir / "unsw_nb15_causal.npz",
     )
     save_processed_bundle_npz(
-        _dummy_bundle("cicddos2019_canonical", _valid_ddos_prov(cap_tr=1, cap_te=2, chunks=1)),
+        _dummy_bundle("cicddos2019_canonical", _valid_ddos_prov(cap_tr=1, cap_te=2, chunks=1, seed_val=7)),
         cache_dir / "cicddos2019_sample.npz",
     )
     save_processed_bundle_npz(
-        _dummy_bundle("cicids2018_canonical", _valid_ids18_prov(cap=500)),
+        _dummy_bundle("cicids2018_canonical", _valid_ids18_prov(cap=500, seed_val=7)),
         cache_dir / "cicids2018_sample.npz",
     )
 
     empty_data = tmp_path / "empty_raw"
     empty_data.mkdir()
+    with pytest.raises(ValueError, match="缓存抽样参数不匹配"):
+        build_causal_dataset_bundles(
+            data_root=empty_data,
+            cache_dir=cache_dir,
+            seed=42,
+            sampling_mode="sample",
+            ddos_max_chunks=12,
+        )
+
+    #    1b) 传入匹配参数时正常命中，标注 schema_validated_npz_cache 并记录 requested_params 与 cached_params
     _, sampling_meta = build_causal_dataset_bundles(
         data_root=empty_data,
         cache_dir=cache_dir,
-        seed=42,
+        seed=7,
         sampling_mode="sample",
-        ddos_max_chunks=12,
+        ddos_max_chunks=1,
+        ddos_cap_train=1,
+        ddos_cap_test=2,
+        ids18_cap=500,
     )
     assert sampling_meta["cicddos2019"]["zips_scanned"] == ["CSV-01-12.zip", "CSV-03-11.zip"]
     assert sampling_meta["cicddos2019"]["per_raw_label_cap_train"] == 1
     assert sampling_meta["cicddos2019"]["per_raw_label_cap_test"] == 2
     assert sampling_meta["cicddos2019"]["max_chunks_per_member"] == 1
     assert sampling_meta["cicddos2019"]["seed"] == 7
-    assert sampling_meta["cicddos2019"]["provenance_source"] == "verified_npz_cache"
+    assert sampling_meta["cicddos2019"]["provenance_source"] == "schema_validated_npz_cache"
+    assert sampling_meta["cicddos2019"]["raw_archives_rehashed"] is False
+    assert sampling_meta["cicddos2019"]["requested_params"] == sampling_meta["cicddos2019"]["cached_params"]
     assert sampling_meta["cicids2018"]["zips_scanned"] == ["archive.zip"]
     assert sampling_meta["cicids2018"]["per_raw_label_cap"] == 500
     assert sampling_meta["cicids2018"]["train_rows"] == 24
@@ -445,11 +463,14 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
 
     legacy_cache = tmp_path / "legacy_cache"
     save_processed_bundle_npz(
-        _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov()),
+        _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov(seed_val=42)),
         legacy_cache / "unsw_nb15_causal.npz",
     )
     save_processed_bundle_npz(
-        _dummy_bundle("cicddos2019_canonical", _valid_ddos_prov()),
+        _dummy_bundle(
+            "cicddos2019_canonical",
+            _valid_ddos_prov(cap_tr=16000, cap_te=22857, chunks=12, seed_val=42),
+        ),
         legacy_cache / "cicddos2019_sample.npz",
     )
     save_processed_bundle_npz(
@@ -467,20 +488,44 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
             sampling_mode="sample",
         )
 
+    # 2b. CLI `nids benchmark` 遇到旧缓存 ValueError 应返回稳定退出码 2 并输出重建指引（无未捕获堆栈）
+    from typer.testing import CliRunner
+
+    from nids.cli import app as cli_app
+
+    cli_res = CliRunner().invoke(
+        cli_app,
+        [
+            "benchmark",
+            "--data-dir",
+            str(decoy_raw),
+            "--cache-dir",
+            str(legacy_cache),
+            "--checkpoints-root",
+            str(tmp_path / "ckpts"),
+            "--output-json",
+            str(tmp_path / "out.json"),
+            "--skip-v1",
+        ],
+    )
+    assert cli_res.exit_code == 2
+    assert "BENCHMARK ERROR" in cli_res.output
+    assert "HINT" in cli_res.output
+
     # 3. DDoS 缓存缺失 zips_scanned 时同样必须显式报错拦截（不能只校验 CIC-IDS2018）
     bad_ddos_cache = tmp_path / "bad_ddos_cache"
     save_processed_bundle_npz(
-        _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov()),
+        _dummy_bundle("unsw_nb15_canonical", _valid_unsw_prov(seed_val=42)),
         bad_ddos_cache / "unsw_nb15_causal.npz",
     )
-    bad_ddos_prov = _valid_ddos_prov()
+    bad_ddos_prov = _valid_ddos_prov(cap_tr=16000, cap_te=22857, chunks=12, seed_val=42)
     bad_ddos_prov["zips_scanned"] = []
     save_processed_bundle_npz(
         _dummy_bundle("cicddos2019_canonical", bad_ddos_prov),
         bad_ddos_cache / "cicddos2019_sample.npz",
     )
     save_processed_bundle_npz(
-        _dummy_bundle("cicids2018_canonical", _valid_ids18_prov()),
+        _dummy_bundle("cicids2018_canonical", _valid_ids18_prov(cap=20000, seed_val=42)),
         bad_ddos_cache / "cicids2018_sample.npz",
     )
     with pytest.raises(ValueError, match="zips_scanned"):
@@ -490,6 +535,19 @@ def test_npz_provenance_roundtrip_strict_cache_restore_and_no_dir_inference(
             seed=42,
             sampling_mode="sample",
         )
+
+    # 4. _detect_git_short_sha 仅读取 NIDS 自身源码仓库，切到外部无关目录不会误读其他仓库
+    from nids.evaluation.benchmark import _detect_git_short_sha
+
+    sha_in_repo = _detect_git_short_sha()
+    orig_cwd = Path.cwd()
+    try:
+        import os
+
+        os.chdir(tmp_path)
+        assert _detect_git_short_sha() == sha_in_repo
+    finally:
+        os.chdir(orig_cwd)
 
 
 @pytest.mark.parametrize(

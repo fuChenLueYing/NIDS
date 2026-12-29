@@ -1,4 +1,4 @@
-# Zeek 与 Docker 部署及接入指南（`v2.1.1`）
+# Zeek 与 Docker 部署及接入指南（`v2.1.2`）
 
 本文档说明如何在 Linux、WSL2 或 Docker 中运行 Zeek 6/7/8 采集脚本，并将 JSONL 日志安全接入 NIDS 检测服务。
 
@@ -105,7 +105,8 @@ nids serve \
   - 内置 Web 看板检测到 `auth_required=true` 后自动弹出密钥输入框，仅保存在当前标签页 `sessionStorage`。
 - `NIDS_ALLOWED_ORIGINS`：逗号分隔的 WebSocket `Origin` 白名单（默认仅放行同源及 `localhost` / `127.0.0.1` / `::1`，非法来源返回 WS 关闭码 `1008`）
 - `NIDS_ALLOW_INSECURE_NO_AUTH`：默认 `false`（非本地地址无密钥时拒绝启动）；仅隔离实验环境可设为 `true`
-- `NIDS_VERIFY_CHECKPOINT_MANIFEST`：设为 `true`（或 CLI 传入 `--verify-checksum`）时，强制要求检查点目录包含并通过 `checkpoint_sha256.json` SHA-256 完整性校验；**安全边界提示**：LightGBM 文本模型解析与 TreeSHAP 假定检查点来自可信构建来源，生产部署请务必将模型目录设为只读并启用校验清单。
+- `NIDS_VERIFY_CHECKPOINT_MANIFEST`：设为 `true`（或 CLI 传入 `--verify-checksum`）时，强制要求检查点在任何 ONNX/LightGBM/PyTorch 解析前通过全文件覆盖的 SHA-256 完整性校验；
+- `NIDS_CHECKPOINT_MANIFEST`：可选（或 CLI 传入 `--checksum-manifest`），指定位于检查点目录之外的只读受保护 SHA-256 校验清单路径（指定后自动启用严格校验）；**安全边界提示**：LightGBM 文本模型解析与 TreeSHAP 假定检查点来自可信构建来源（`CVE-2026-92786`），生产部署请务必将模型目录设为只读并使用外部受保护构建清单校验。
 
 ### 接口列表
 

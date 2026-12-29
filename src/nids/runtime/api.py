@@ -174,7 +174,7 @@ def create_app(
     allowed_origins: list[str] | None = None,
     zeek_log_path: str | Path | None = None,
 ) -> FastAPI:
-    """构建 NIDS v2.0 FastAPI 应用实例（支持可选 API Key 认证、Origin 校验与 Zeek 日志后台监听）。
+    """构建 NIDS v2.1 FastAPI 应用实例（支持可选 API Key 认证、Origin 校验与 Zeek 日志后台监听）。
 
     安全说明：
       - 当传入 `api_key` 或设置环境变量 `NIDS_API_KEY` 时，除 `/api/health` 与 `/` 外，所有接口
@@ -265,7 +265,7 @@ def create_app(
                 watcher_state["status"] = "stopped"
 
     app = FastAPI(
-        title="NIDS v2.0 (Deep-DFC Hybrid Cascade + Zeek)",
+        title="NIDS v2.1 (Deep-DFC Hybrid Cascade + Zeek)",
         version="2.1.1",
         description="基于可微深度模糊原型 (Deep-DFC)、级联树/神经网络与 Split Conformal 拒识的入侵检测服务",
         lifespan=_lifespan,
@@ -295,7 +295,7 @@ def create_app(
         }
         if _WEB_INDEX.exists():
             return HTMLResponse(_WEB_INDEX.read_text(encoding="utf-8"), headers=headers)
-        return HTMLResponse("<h1>NIDS v2.0 API Ready</h1>", headers=headers)
+        return HTMLResponse("<h1>NIDS v2.1 API Ready</h1>", headers=headers)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:

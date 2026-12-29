@@ -1,4 +1,4 @@
-"""NIDS v2.0 统一命令行工具 (`nids`)。"""
+"""NIDS v2.1 统一命令行工具 (`nids`)。"""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from nids.training import AfcmMoeTrainer, DeepDfcCascadeTrainer
 
 app = typer.Typer(
     name="nids",
-    help="NIDS v2.0 — Deep-DFC 级联网络入侵检测命令行工具",
+    help="NIDS v2.1 — Deep-DFC 级联网络入侵检测命令行工具",
     no_args_is_help=True,
 )
 console = Console()
@@ -96,7 +96,7 @@ def train(
     ),
     engine: Literal["deep_dfc_cascade", "afcm_moe"] = typer.Option(
         "deep_dfc_cascade",
-        help="核心算法引擎: deep_dfc_cascade (v2.0 重构版方案B) | afcm_moe (v1.0 基线)",
+        help="核心算法引擎: deep_dfc_cascade (v2.x 引擎系列) | afcm_moe (v1.0 基线)",
     ),
     config_path: str | None = typer.Option(
         None,
@@ -105,7 +105,7 @@ def train(
     save_dir: str = typer.Option("artifacts/checkpoints/latest", help="模型与 ONNX 保存目录"),
     max_samples: int | None = typer.Option(None, help="每个 split 的最大抽样数"),
 ) -> None:
-    """执行 NIDS v2.0 (Deep-DFC Hybrid Cascade) 或 v1.0 (AFCM-MoE) GPU 训练、校准与 ONNX 导出。"""
+    """执行 NIDS v2.1 (Deep-DFC Hybrid Cascade) 或 v1.0 (AFCM-MoE) GPU 训练、校准与 ONNX 导出。"""
     cfg = load_config(config_path)
     cfg.project.engine = engine
 
@@ -146,7 +146,7 @@ def train(
         )
         r = artifacts.eval_report
         r_fast = artifacts.eval_report_early_exit
-        title = f"NIDS v2.0 Deep-DFC Hybrid Cascade 评估结果 ({bundle.dataset_name})"
+        title = f"NIDS v2.1 Deep-DFC Hybrid Cascade 评估结果 ({bundle.dataset_name})"
         elapsed_sec = artifacts.train_seconds
     else:
         v1_art = AfcmMoeTrainer(cfg).fit_and_evaluate(bundle, save_dir=save_dir, export_onnx=True)
@@ -227,7 +227,7 @@ def benchmark(
         "--eval-only",
         help="仅加载 checkpoints_root 下已有完整检查点执行纯推理复评与压测，不重新训练也不覆盖权重",
     ),
-    skip_v1: bool = typer.Option(False, help="若设置则仅运行 v2.0 基准，跳过 v1.0 复跑"),
+    skip_v1: bool = typer.Option(False, help="若设置则仅运行 v2.x 基准，跳过 v1.0 复跑"),
 ) -> None:
     """运行三库基准、Full/Early-Exit 双路径 Conformal 审计与压测（支持 --eval-only 纯推理复现）。"""
     cfg = load_config(config_path)

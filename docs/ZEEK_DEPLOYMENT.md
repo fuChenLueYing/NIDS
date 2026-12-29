@@ -9,6 +9,7 @@
 ## 一、Zeek 脚本实际采集的内容与窗口说明
 
 [zeek/scripts/nids_features.zeek](../zeek/scripts/nids_features.zeek) 在连接结束时向 `nids_features.log` 写入单行 JSON，包含：
+
 - 基础五元组、协议、服务、连接状态、`history`、持续时长、双向字节/包数、内外网标记；
 - TCP 握手时延（`tcp_synack_ms` 与 `tcp_rtt_ms`，未观测到完整握手时为 `-1.0`，由聚合器转为 `NaN`）；
 - TLS/DNS/HTTP 基础字段与字符串香农熵；
@@ -30,6 +31,7 @@ docker compose up -d --build
 ```
 
 编排说明（[docker-compose.yml](../docker-compose.yml)）：
+
 - `zeek-sensor` 运行 `zeek/zeek:7.0`，将日志输出至 `./logs/zeek/nids_features.log`；
 - `nids-engine` 使用 [Dockerfile](../Dockerfile) 构建并安装 `/usr/local/bin/nids-core`，后台通过 `NIDS_ZEEK_LOG` 增量监听 Zeek 日志（若服务先于日志文件启动，文件创建后会从字节偏移 `0` 读取，不丢失首批记录；按行推进字节游标并隔离单条记录检测异常，避免重启跳行，异常计数 `record_errors` 与状态见 `/api/health` 的 `zeek_watcher`）。
 
@@ -38,6 +40,7 @@ docker compose up -d --build
 ## 三、方式二：原生 Linux / WSL2 安装 Zeek 运行
 
 ### 1. 安装 Zeek 7（Ubuntu 24.04 示例）
+
 ```bash
 echo 'deb http://download.opensuse.org/repositories/security:/zeek/xUbuntu_24.04/ /' | sudo tee /etc/apt/sources.list.d/security:zeek.list
 curl -fsSL https://download.opensuse.org/repositories/security:/zeek/xUbuntu_24.04/Release.key | gpg --dearmor | sudo tee /etc/apt/trusted.gpg.d/security_zeek.gpg > /dev/null
@@ -46,6 +49,7 @@ export PATH="/opt/zeek/bin:$PATH"
 ```
 
 ### 2. 离线解析 PCAP 并回放检测
+
 ```bash
 # 1. 解析 PCAP 生成 nids_features.log (JSONL)
 zeek -C -r capture.pcap ./zeek/scripts/local-nids.zeek
@@ -63,6 +67,7 @@ nids replay \
 ```
 
 ### 3. 实时抓包并启动 Web 监控服务
+
 ```bash
 # 终端 1：启动 Zeek 实时采集
 mkdir -p logs/zeek && cd logs/zeek
@@ -90,6 +95,7 @@ nids serve \
 ## 四、环境变量、鉴权方式与 HTTP / WebSocket 接口
 
 ### 支持的环境变量（`nids serve`）
+
 - `NIDS_MODEL_DIR`：模型检查点目录（默认 `artifacts/checkpoints/latest`）
 - `NIDS_ALERT_LOG`：ECS 告警落盘路径（默认 `logs/alerts.ecs.jsonl`）
 - `NIDS_ZEEK_LOG`：可选，后台增量监听的 Zeek JSONL 文件路径

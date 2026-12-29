@@ -47,7 +47,8 @@
 ## 离线测试中数据摘要（v2.1.0 实测 vs 历史 v1.0 参考值）
 
 > 以下均为本机环境（RTX 3060 Laptop GPU + CPU ONNX Runtime）在公开数据集上的**离线测试中数据**（见 [artifacts/benchmark_results_v2.json](artifacts/benchmark_results_v2.json)）。其中 **UNSW-NB15** 为官方全量分割，**CIC-DDoS2019** 与 **CSE-CIC-IDS2018** 为**配额抽样子集**（详见 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）。
-> **评测口径说明**：`v2.1.0` 已在 4 组数据集上使用上述 5 项算法改进完整重训并导出单文件 ONNX，同时记录了检查点 SHA-256 指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.1 SHA-256 完全一致；CIC 系列 v2.1 采用跨 chunk 10 秒尾部特征而历史 v1.0 沿用旧特征批处理）。
+>
+> **评测口径与 5 项算法改进说明**：`v2.1.0` 已在 4 组数据集上基于以下 5 项算法改进完整重训并导出单文件 ONNX（`v2.1.1` 沿用该批检查点权重，未重训，仅补充包外 CLI 默认配置回退与 NPZ 抽样清单持久化）：① Stage-1A 梯度提升树采用方案 B（训练与验证早停同权提权 + 推理精确贝叶斯先验还原）；② GBDT 抗跨日过拟合正则化；③ 逐分支独立温度对齐与校准概率凸组合融合；④ Deep-DFC 逐维精度正则、PLR 频率平滑正则与 8 正常原型池；⑤ 自适应四分集切分（恢复训练拟合样本比例至 `82%–89%`），详述见 [ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)。报告同时记录了检查点 SHA-256 指纹清单（`checkpoint_manifest`）。因 `v1.0` 已暂停维护，表中 `v1.0` 列为**历史 v1.0 参考值**（UNSW 测试集与 v2.1 SHA-256 完全一致；CIC 系列 v2.1 采用跨 chunk 10 秒尾部特征而历史 v1.0 沿用旧特征批处理）。
 
 | 评测数据集（类型 / 测试样本数） | 版本 | Accuracy | Macro-F1 | Weighted-F1 | Binary DR | Binary FPR | ROC-AUC | PR-AUC |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -60,7 +61,7 @@
 | **三库合并** *(10 类 / 317,508)* | 历史 v1.0 参考 | 90.86% | 73.16% | 91.77% | **97.84%** | 9.48% | **0.99423** | **0.99726** |
 | | **v2.1.0** | **91.34%** | **73.19%** | **92.08%** | 97.81% | **8.48%** | 0.99421 | 0.99720 |
 
-- **纯全局 Split Conformal 与早退攻击分流审计（测试中数据，$\alpha=0.05$）**：Full 路径实测覆盖率为 `91.89%`（UNSW）、`90.95%`（CIC-IDS2018）、`83.54%`（CIC-DDoS2019）、`93.24%`（三库合并）；默认 Early-Exit 路径下，UNSW 攻击早退路由率与最终漏检率均为 `0.0000%`；CIC-DDoS2019 路由率 `0.0086%` 全部被 Conformal 护栏挽救，**最终早退漏检率为 `0.0000%`**；CIC-IDS2018 与三库合并最终早退漏检率分别为 `0.4786%` 与 `0.2439%`。
+- **纯全局 Split Conformal 与早退攻击分流审计（测试中数据，$\alpha=0.05$）**：Full 路径实测覆盖率为 `91.89%`（UNSW）、`90.95%`（CSE-CIC-IDS2018）、`83.54%`（CIC-DDoS2019）、`93.24%`（三库合并）；默认 Early-Exit 路径下，UNSW 攻击早退路由率与最终漏检率均为 `0.0000%`；CIC-DDoS2019 路由率 `0.0086%` 全部被 Conformal 护栏挽救，**最终早退漏检率为 `0.0000%`**；CSE-CIC-IDS2018 与三库合并最终早退漏检率分别为 `0.4786%` 与 `0.2439%`。
 - **LOAO 留出测试客观说明（UNSW `Reconnaissance`）**：测试中总捕获率 `82.38%` 主要来自监督分类器向其他攻击类的跨类泛化（`82.35%`），纯 OOD/Conformal 触发率为 `26.40%`，带来的**独立新增捕获率为 `0.03%`**（正常流 Conformal 拒识率 `0.10%`，纯几何 OOD 连续排序 ROC-AUC 为 `0.9867`）。
 - 更多逐类数据、EMA 推理差分、延迟测试与局限性请见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md) 与 [docs/V2_VS_V1_COMPARISON.md](docs/V2_VS_V1_COMPARISON.md)。
 
@@ -80,7 +81,7 @@ NIDS/
 ├── src/nids/                            # Python 源码（特征、数据集、模型、基准、运行时 API 与看板）
 ├── tests/                               # Pytest 自动化回归与异步监听测试
 ├── artifacts/                           # 测试基准 JSON 与检查点元信息（不含大模型权重）
-└── docs/                                # 架构说明、基准报告、v2.0 vs v1.0 对比与部署指南
+└── docs/                                # 架构说明、基准报告、v2.1 vs v1.0 对比与部署指南
 ```
 
 ---
@@ -90,16 +91,27 @@ NIDS/
 > **关于模型权重**：`.pt` / `.onnx` / `.cbm` / LightGBM `.txt` 权重文件未随 Git 分发。请先执行步骤 3 训练演示模型（约 15 秒）或自有数据集模型；若权重缺失，`nids serve` 会安全启动并在 `/api/health` 返回 `model_not_loaded`。
 
 ### 1. 安装环境与依赖
+
+Linux / macOS（Bash）：
+
 ```bash
 python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows:     .venv\Scripts\activate
+source .venv/bin/activate
+pip install "torch>=2.5,<2.11" --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[dev]"
+```
 
+Windows（PowerShell）：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install "torch>=2.5,<2.11" --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[dev]"
 ```
 
 ### 2. 编译并测试 C++20 核心程序（可选）
+
 ```bash
 cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DNIDS_BUILD_TESTS=ON
 cmake --build build/release --parallel
@@ -107,6 +119,9 @@ ctest --test-dir build/release --output-on-failure
 ```
 
 ### 3. 训练模型或复现离线基准
+
+Linux / macOS（Bash，Windows 若用 Git Bash / WSL2 可直接运行）：
+
 ```bash
 # 快速演示：使用合成 Zeek 流量训练小型检查点
 nids train --dataset synthetic --save-dir artifacts/checkpoints/demo
@@ -122,7 +137,19 @@ nids benchmark --data-dir /path/to/datasets_root --mode sample --eval-only \
 nids benchmark --data-dir /path/to/datasets_root --mode sample --output-json artifacts/benchmark_results_v2.json
 ```
 
+Windows（PowerShell，使用反引号 `` ` `` 续行）：
+
+```powershell
+nids train --dataset synthetic --save-dir artifacts/checkpoints/demo
+
+nids benchmark --data-dir C:\path\to\datasets_root --mode sample --eval-only `
+  --checkpoints-root artifacts/checkpoints --output-json artifacts/benchmark_results_v2.json
+```
+
 ### 4. 回放日志与启动 Web 服务
+
+Linux / macOS（Bash）：
+
 ```bash
 # 生成仿真 Zeek 日志并回放
 nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/demo --generate-demo
@@ -135,7 +162,22 @@ nids serve --model-dir artifacts/checkpoints/demo --host 0.0.0.0 --port 8088 \
   --api-key "$NIDS_API_KEY" --allowed-origins "https://soc.example.internal"
 ```
 
+Windows（PowerShell）：
+
+```powershell
+nids replay --input-file logs/sample_zeek.jsonl --model-dir artifacts/checkpoints/demo --generate-demo
+
+# 本机启动 Web 看板 (http://127.0.0.1:8088)
+nids serve --model-dir artifacts/checkpoints/demo --host 127.0.0.1 --port 8088
+
+# 跨机监听（fail-closed：必须配置 --api-key / $env:NIDS_API_KEY）
+$env:NIDS_API_KEY = "replace-with-strong-random-secret"
+nids serve --model-dir artifacts/checkpoints/demo --host 0.0.0.0 --port 8088 `
+  --api-key $env:NIDS_API_KEY --allowed-origins "https://soc.example.internal"
+```
+
 ### 5. 运行静态检查、类型检查与自动化测试
+
 ```bash
 ruff check src tests
 mypy src
@@ -145,16 +187,17 @@ pytest
 ---
 
 ## 相关文档
+
 - [系统架构与实现说明 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
 - [离线性能基准与审计报告 (docs/BENCHMARK_REPORT.md)](docs/BENCHMARK_REPORT.md)
-- [v2.0 与 v1.0 对比分析 (docs/V2_VS_V1_COMPARISON.md)](docs/V2_VS_V1_COMPARISON.md)
+- [v2.1 与 v1.0 对比分析 (docs/V2_VS_V1_COMPARISON.md)](docs/V2_VS_V1_COMPARISON.md)
 - [Zeek 与 Docker 部署指南 (docs/ZEEK_DEPLOYMENT.md)](docs/ZEEK_DEPLOYMENT.md)
 
 ---
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献中的模糊聚类与神经网络结合思路，现已迭代演化为当前的 v2.0 代码架构）。
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献中的模糊聚类与神经网络结合思路，现已迭代演化为当前的 v2.x 引擎系列代码架构，当前版本 `v2.1.1`）。
 2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
 3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
 4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.

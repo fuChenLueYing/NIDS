@@ -1,4 +1,4 @@
-"""NIDS v2.0 — Deep-DFC Hybrid Cascade 网络入侵检测引擎。"""
+"""NIDS v2.1 — Deep-DFC Hybrid Cascade 网络入侵检测引擎。"""
 
 __version__ = "2.1.1"
 

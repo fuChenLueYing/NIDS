@@ -2,10 +2,11 @@
 
 > **重要声明**：
 > 1. 本报告中的所有准确率、F1、AUC、覆盖率、加速比与延迟数值，**全部为本地环境在离线公开数据集（其中 CIC-DDoS2019 与 CSE-CIC-IDS2018 为配额抽样子集）及合成压力测试中的测试中数据**，不代表真实生产网络中的固定表现。
-> 2. 原始结果记录于 [artifacts/benchmark_results_v2.json](../artifacts/benchmark_results_v2.json)。本次 `v2.1.0` 在全部 4 组数据集上使用新算法（GBDT 方案 B 训练提权+同权早停+推理精确贝叶斯还原、跨日正则、逐分支独立温度对齐的概率凸组合融合、Deep-DFC 逐维精度/PLR 频率正则与 8 正常原型池、自适应四分集）**完整重新训练并导出单文件 ONNX**，记录了各检查点文件的 SHA-256 指纹清单（`checkpoint_manifest`）。
+> 2. 原始结果记录于 [artifacts/benchmark_results_v2.json](../artifacts/benchmark_results_v2.json)。本次 `v2.1.0` 在全部 4 组数据集上使用新算法（GBDT 方案 B 训练提权+同权早停+推理精确贝叶斯还原、跨日正则、逐分支独立温度对齐的概率凸组合融合、Deep-DFC 逐维精度/PLR 频率正则与 8 正常原型池、自适应四分集）**完整重新训练并导出单文件 ONNX**，记录了各检查点文件的 SHA-256 指纹清单（`checkpoint_manifest`）；`v2.1.1` 沿用该批已训练检查点（未重新训练），补充了包外运行 CLI 的默认配置回退与 NPZ 缓存的扫描归档清单（`zips_scanned`）持久化与回填。
 > 3. **历史 v1.0 参考值说明**：作者已暂停对 `v1.0` 的进一步维护，表中 `v1.0` 列为保留自先前跑批的**历史 v1.0 参考值**（其中 UNSW 测试集 `x_test`/`y_test` SHA-256 与 v2.1 完全一致；CIC 系列 `y_test` SHA-256 一致，但 v2.1 采用跨 chunk 10 秒尾部传递特征而历史 v1.0 沿用旧特征批处理，不再作为逐条输入完全一致的同源对照）。指标与 JSON 的算术一致性不等于零成本独立复现——完整复现仍需准备原始数据集、训练权重与兼容硬件。
 
-复现命令（代码见 [src/nids/evaluation/benchmark.py](../src/nids/evaluation/benchmark.py)）：
+复现命令（代码见 [src/nids/evaluation/benchmark.py](../src/nids/evaluation/benchmark.py)；Windows PowerShell 请将行尾 `\` 换为反引号 `` ` `` 或合并为单行）：
+
 ```bash
 # 1. 纯推理复现当前检查点的评估与压测数据（绝不训练或覆盖权重）
 nids benchmark --data-dir /path/to/datasets_root --mode sample --eval-only \
@@ -87,7 +88,7 @@ nids benchmark --data-dir /path/to/datasets_root --mode sample --skip-v1 --outpu
 
 ## 五、ONNX 偏差、CPU 延迟微基准与早退实测（测试中数据）
 
-- **单文件 ONNX 导出最大绝对误差（与 PyTorch 对比，零 `.onnx.data` sidecar）**：UNSW $4.31 \times 10^{-6}$、CIC-DDoS2019 $9.54 \times 10^{-7}$、CIC-IDS2018 $9.54 \times 10^{-7}$、Combined $1.05 \times 10^{-5}$。
+- **单文件 ONNX 导出最大绝对误差（与 PyTorch 对比，零 `.onnx.data` sidecar）**：UNSW $4.31 \times 10^{-6}$、CIC-DDoS2019 $9.54 \times 10^{-7}$、CSE-CIC-IDS2018 $9.54 \times 10^{-7}$、Combined $1.05 \times 10^{-5}$。
 - **本机 CPU 微基准（`v2.1.0` 实测中数据）**：
 
 | 测试项 | UNSW-NB15 (8 类) | Combined (10 类) | 备注 |

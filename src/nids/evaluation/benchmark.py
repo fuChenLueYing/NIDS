@@ -687,7 +687,7 @@ def _run_same_split_comparison(
             bundle.y_test,
             p_full_cpu.probs,
             bundle.class_names,
-            model_name="NIDS v2.0 Deep-DFC Hybrid Cascade (Full)",
+            model_name="NIDS v2.1 Deep-DFC Hybrid Cascade (Full)",
             dataset_name=bundle.dataset_name,
             elapsed_sec=dt_full,
         ).to_dict()
@@ -695,7 +695,7 @@ def _run_same_split_comparison(
             bundle.y_test,
             p_fast_cpu.probs,
             bundle.class_names,
-            model_name="NIDS v2.0 Deep-DFC Hybrid Cascade (Early-Exit)",
+            model_name="NIDS v2.1 Deep-DFC Hybrid Cascade (Early-Exit)",
             dataset_name=bundle.dataset_name,
             elapsed_sec=dt_fast,
         ).to_dict()
@@ -706,7 +706,7 @@ def _run_same_split_comparison(
                 bundle.y_test,
                 bprobs,
                 bundle.class_names,
-                model_name=f"v2.0-branch-{bname}",
+                model_name=f"v2.1-branch-{bname}",
                 dataset_name=bundle.dataset_name,
                 elapsed_sec=dt_full,
             )

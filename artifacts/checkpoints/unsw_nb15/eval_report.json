@@ -1,5 +1,5 @@
 {
-  "model_name": "NIDS v2.0 Deep-DFC Hybrid Cascade (Full)",
+  "model_name": "NIDS v2.1 Deep-DFC Hybrid Cascade (Full)",
   "dataset_name": "unsw_nb15_canonical",
   "num_samples": 82332,
   "accuracy": 0.777013,

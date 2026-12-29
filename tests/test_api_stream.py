@@ -55,7 +55,7 @@ def test_realtime_detector_replay_and_fastapi_endpoints(tmp_path: Path) -> None:
 
     r_home = client.get("/")
     assert r_home.status_code == 200
-    assert "NIDS v2.0" in r_home.text
+    assert "NIDS v2.1" in r_home.text
 
     r_health = client.get("/api/health")
     assert r_health.status_code == 200

@@ -50,6 +50,7 @@ flowchart TD
 | `69..75` | `inductive_window_graph` | 7 | 窗口连接数、SYN/REJ 错误率、源连接数与端口多样性、近 100 流同服务占比、源出度+目的入度对数扇出度（不输入 IP 地址本身） |
 
 ### 逐数据源窗口真实口径（避免跨源口径混淆）
+
 1. **在线实时流（C++20 `StreamFeatureAggregator` 与 Python `ZeekStreamExtractor`）**：
    - 维护单调递增事件时间水位线 `watermark_ts` 与按 `(ts, seq)` 排序的最小堆，淘汰 `< watermark_ts - W`（2 秒与 10 秒）的过期事件；
    - **乱序迟到记录的严格自身事件时间口径**：顺序到达记录走 $O(1)$ 哈希快路径；当遇到乱序迟到记录（`ts < watermark_ts`）时，超出水位线窗（`ts < watermark_ts - W`）的记录不写入水位线窗且仅计入自身，仍在水位线窗内的轻度迟到记录按自身 `[ts - W, ts]`（2 秒/10 秒）及 `ev.ts <= ts`（最近 100 条连接）过滤统计，**绝不计入 `ev.ts > ts` 的相对未来事件**；
@@ -64,11 +65,13 @@ flowchart TD
 ## 三、模型分支、早退安全边界与在线 EMA 联动
 
 ### 1. Stage 0 早退边界与 Stage 1A 树分支（[cascade_hybrid.py](../src/nids/models/cascade_hybrid.py)、[gbdt_branch.py](../src/nids/models/gbdt_branch.py)）
+
 - **越界前置拦截**：在执行 Stage-0 之前先计算预截断输入越界幅度 `input_exc`；若越界 Z-Score $\ge 3.0$ 或其 OOD 分量超过阈值，**强制禁止早退**，送入 Stage-1 完整模型与 Conformal 评判。
 - **不屏蔽告警与标志位一致**：运行时对全部流统一执行 Conformal 与 OOD 判定，不再对 `stage0_exited` 流做告警屏蔽；早退流命中 OOD 或 Conformal 拒识时，`is_zero_day_anomaly` 字段与最终预测类别（`ZeroDay_Anomaly` / `ZeroDay_Abstain`）及 ECS 输出保持一致。
 - **Stage 1A（方案 B 贝叶斯先验还原 + 跨日抗过拟合正则）**：多分类 `LightGBM`（`max_depth=9`、`min_child_samples=60`、`feature_fraction=0.72`、`reg_lambda=5.0`）与 `CatBoost`（`l2_leaf_reg=6.0`）直接处理 `NaN`。训练与验证集早停传入一致的温和类别权重 $w_c \in [1.0, 2.5]$（消除早停错配），推理输出端按贝叶斯定理执行精确先验还原 $P(c\mid x) \propto P_w(c\mid x)/w_c$（持久化于 `gbdt_meta.json`，同时向下兼容未记录 `class_weights` 的历史检查点）。
 
 ### 2. Stage 1B 深度分支、单文件 ONNX 契约与动态 EMA 切换（[deep_dfc_net.py](../src/nids/models/deep_dfc_net.py)、[onnx_export.py](../src/nids/models/onnx_export.py)、[deep_dfc.py](../src/nids/models/deep_dfc.py)）
+
 - 深度分支组合 `PLR-TabM`（$K=8$ 共享参数集成，附 PLR 频率 L2 平滑正则以抑制跨时段协变量偏移震荡）、作用于 7 组特征的双向线性状态空间模块（简化实现）和 `Deep-DFC` Student-t 模糊原型层（8 正常原型 + 12 攻击原型，逐原型逐维正精度向量 $\boldsymbol{\pi}_k \in \mathbb{R}_+^{64}$ 附 L2 精度正则，避免正常原型盆地收缩过窄；`dfc_loss_weight=0.12`），使用 `torch.onnx.export(..., dynamo=True, external_data=False)` 将全部权重内嵌导出为**真正单文件 `deep_dfc.onnx`**（不生成 `.onnx.data` sidecar；若覆盖旧导出会清理残留 `.onnx.data`）。
 - **逐分支独立温度对齐与校准概率融合（[cascade_hybrid.py](../src/nids/models/cascade_hybrid.py)）**：在 `val` 折上先分别为 `LightGBM`、`CatBoost`、`Deep-DFC` 拟合独立温度系数 $(T_{\text{lgbm}}, T_{\text{cb}}, T_{\text{dfc}})$，对齐无平滑 GBDT 与带 Focal/Label-Smoothing 深度分支的概率量纲；再在概率空间拟合凸组合权重与后置温度（`fusion_mode="calibrated_linear_prob"`），防止单分支在分布偏移下通过极小对数概率硬否决其余分支（同时向下兼容历史 `log_linear` 检查点）。
 - **检查点完整性与容错回退**：`is_valid_onnx_artifact` 会解析 ONNX 图并核验任何声明的外部权重文件（兼容旧导出拆分格式）；若 ONNX 文件损坏或缺少 sidecar 且目录中存在 `deep_dfc.pt`（或 v1 `afcm_moe.pt`），加载器会记录警告并自动回退至 PyTorch 权重而不崩溃。
@@ -95,7 +98,7 @@ flowchart TD
 
 ## 参考文献 (References)
 
-1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.0 架构）。
+1. Gang Wang, Jinxing Hao, Jian Ma, and Lihua Huang, *"A new approach to intrusion detection using Artificial Neural Networks and fuzzy clustering"*, Expert Systems with Applications, 2010; and related follow-up study *"Alternative Fuzzy C-means Clustering (AFCM) and Artificial Neural Networks (ANN) for building a robust intrusion detection engine"*（本项目早期原型阶段参考该文献的模糊聚类思想，现已重构演化为当前的 v2.x 引擎系列架构，当前版本 `v2.1.1`）。
 2. Yury Gorishniy et al., *"TabM: Advancing Tabular Deep Learning with Parameter-Efficient Ensembling"*, ICLR 2025.
 3. Yury Gorishniy, Ivan Rubachev, and Artem Babenko, *"On Embeddings for Numerical Features in Tabular Deep Learning"*, NeurIPS 2022.
 4. Albert Gu and Tri Dao, *"Mamba: Linear-Time Sequence Modeling with Selective State Spaces"*, COLM 2024.

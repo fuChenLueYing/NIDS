@@ -8,7 +8,7 @@
 project:
   name: "NIDS-Deep-DFC-Hybrid"
   version: "2.1.1"
-  engine: "deep_dfc_cascade" # deep_dfc_cascade (v2.0) | afcm_moe (v1.0)
+  engine: "deep_dfc_cascade" # deep_dfc_cascade (v2.x 引擎系列) | afcm_moe (v1.0)
   seed: 42
   device: "auto" # auto | cuda | cpu
 

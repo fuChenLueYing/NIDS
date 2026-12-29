@@ -1,4 +1,4 @@
-"""基于 Pydantic 的强类型系统配置加载模块 (v2.0 Deep-DFC Hybrid Cascade)。"""
+"""基于 Pydantic 的强类型系统配置加载模块 (v2.x Deep-DFC Hybrid Cascade)。"""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ class AfcmHyperConfig(BaseModel):
 
 
 class DeepDfcCascadeConfig(BaseModel):
-    """v2.0 重构版方案 B（Deep-DFC Hybrid Cascade）核心算法超参数。"""
+    """v2.x（Deep-DFC Hybrid Cascade）核心算法超参数。"""
 
     # Stage-0 极速早退闸门
     stage0_n_estimators: int = Field(default=90, ge=10)
@@ -144,7 +144,7 @@ class RuntimeConfig(BaseModel):
 
 
 class NidsConfig(BaseModel):
-    """Modern NIDS v2.0 顶层完整配置对象。"""
+    """NIDS v2.x 顶层完整配置对象。"""
 
     project: ProjectConfig = Field(default_factory=ProjectConfig)
     features: FeatureConfig = Field(default_factory=FeatureConfig)

@@ -1,4 +1,4 @@
-"""NIDS v2.0 重构版方案 B (Deep-DFC Hybrid Cascade) 端到端 GPU 混合精度训练引擎。
+"""NIDS v2.1 (Deep-DFC Hybrid Cascade) 端到端 GPU 混合精度训练引擎。
 
 完整无泄漏 4 阶段训练与校准管线：
   Phase 1 : 双模态特征预处理器仅在训练子集拟合（输出原生 NaN 矩阵给树模型 + 标准化与缺失掩码给深度模型）；
@@ -54,7 +54,7 @@ console = Console()
 
 @dataclass
 class V2TrainingArtifacts:
-    """v2.0 Deep-DFC Hybrid Cascade 训练、校准与测试产物容器。"""
+    """v2.x Deep-DFC Hybrid Cascade 训练、校准与测试产物容器。"""
 
     cascade: DeepDfcHybridCascade
     eval_report: EvaluationReport
@@ -412,7 +412,7 @@ class DeepDfcCascadeTrainer:
 
         if verbose:
             console.rule(
-                f"[bold cyan]NIDS v2.0 Deep-DFC Hybrid Cascade 训练启动 "
+                f"[bold cyan]NIDS v2.1 Deep-DFC Hybrid Cascade 训练启动 "
                 f"({bundle.dataset_name} | device={self.device})[/bold cyan]"
             )
 
@@ -589,7 +589,7 @@ class DeepDfcCascadeTrainer:
             y_te,
             full_pred.probs,
             bundle.class_names,
-            model_name="NIDS v2.0 Deep-DFC Hybrid Cascade (Full)",
+            model_name="NIDS v2.1 Deep-DFC Hybrid Cascade (Full)",
             dataset_name=bundle.dataset_name,
             elapsed_sec=full_elapsed,
         )
@@ -605,7 +605,7 @@ class DeepDfcCascadeTrainer:
             y_te,
             fast_pred.probs,
             bundle.class_names,
-            model_name="NIDS v2.0 Deep-DFC Hybrid Cascade (Early-Exit)",
+            model_name="NIDS v2.1 Deep-DFC Hybrid Cascade (Early-Exit)",
             dataset_name=bundle.dataset_name,
             elapsed_sec=fast_elapsed,
         )
@@ -616,7 +616,7 @@ class DeepDfcCascadeTrainer:
                 y_te,
                 bprobs,
                 bundle.class_names,
-                model_name=f"v2.0-branch-{bname}",
+                model_name=f"v2.1-branch-{bname}",
                 dataset_name=bundle.dataset_name,
                 elapsed_sec=full_elapsed,
             )

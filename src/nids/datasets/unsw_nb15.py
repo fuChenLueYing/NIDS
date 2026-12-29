@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from nids.datasets.base import BaseDatasetAdapter, DatasetBundle
+from nids.datasets.cicddos2019 import load_processed_bundle_npz
 from nids.features.schema import (
     CANONICAL_CLASSES,
     CANONICAL_FEATURE_DIM,
@@ -288,6 +289,14 @@ class UnswNb15Adapter(BaseDatasetAdapter):
         seed: int = 42,
     ) -> DatasetBundle:
         root = Path(data_dir)
+        if root.suffix.lower() == ".npz":
+            if not root.is_file():
+                raise FileNotFoundError(f"指定的 UNSW-NB15 NPZ 缓存文件不存在: {root}")
+            return load_processed_bundle_npz(root)
+        default_cache = Path("data/processed/unsw_nb15_canonical.npz")
+        if mode == "canonical" and not root.exists() and default_cache.exists():
+            return load_processed_bundle_npz(default_cache)
+
         train_csv = root / "UNSW_NB15_training-set.csv"
         test_csv = root / "UNSW_NB15_testing-set.csv"
 

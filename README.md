@@ -40,7 +40,7 @@
    - **自适应四分集纯全局 Split Conformal**：在大数据集上将独立校准集收敛至 `min(8%, 20,000)` 条（在保证 100% 独立性的同时把训练拟合数据比例从 `76%` 恢复至 `82%–89%`），默认 `mode="global"` 计算无截断有限样本分位数 `q_hat`，并严格区分“Conformal 集合覆盖率”与“OOD 触发拒识”。
    - **告警解释与降级观测**：对告警流调用 `shap.TreeExplainer`（针对 LightGBM）；将依赖缺失、初始化异常、运行异常区分记录，暴露于 `/api/health` 的 `explainer` 字段，并在降级为 `FeatureDeviation` 时写入 `fallback_reason`。
    - **双路可恢复漂移监测**：拉普拉斯平滑 `PSI` + ADWIN 风格有界滑窗均值突变检测器，分别监测拒识率与原型偏离度；流量恢复稳定后自动从 `drifting` 恢复为 `stable`。
-   - **鉴权与看板兼容 + fail-closed**：非回环地址（如 `0.0.0.0`）未设置 `--api-key` / `NIDS_API_KEY` 时默认拒绝启动（除非隔离实验环境显式传 `--allow-insecure-no-auth`）；内置 Web 看板支持输入并保存在 `sessionStorage` 的 API Key，REST 携带 `X-API-Key`，WebSocket 采用握手后首帧 JSON 认证（密钥不进入 URL），全部动态输出经 HTML 转义并附带 CSP 安全头。
+   - **鉴权、检查点完整性校验与 fail-closed**：非回环地址（如 `0.0.0.0`）未设置 `--api-key` / `NIDS_API_KEY` 时默认拒绝启动（除非隔离实验环境显式传 `--allow-insecure-no-auth`）；内置 Web 看板支持输入并保存在 `sessionStorage` 的 API Key，REST 携带 `X-API-Key`，WebSocket 采用握手后首帧 JSON 认证（密钥不进入 URL），全部动态输出经 HTML 转义并附带 CSP 安全头；**可信检查点边界**：`DeepDfcCascadeTrainer` 自动为新建检查点生成 `checkpoint_sha256.json`，`RealtimeNidsDetector` 在解析 LightGBM/CatBoost/ONNX/PyTorch 权重前先校验 SHA-256（可通过 `--verify-checksum` / `NIDS_VERIFY_CHECKPOINT_MANIFEST=true` 强制要求校验清单存在；部署时检查点目录必须来自可信构建来源并设为只读权限）。
 
 ---
 
@@ -97,7 +97,7 @@ Linux / macOS（Bash）：
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install "torch>=2.5,<2.11" --index-url https://download.pytorch.org/whl/cpu
+pip install "torch>=2.5,<3.0" --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[dev]"
 ```
 
@@ -106,7 +106,7 @@ Windows（PowerShell）：
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install "torch>=2.5,<2.11" --index-url https://download.pytorch.org/whl/cpu
+pip install "torch>=2.5,<3.0" --index-url https://download.pytorch.org/whl/cpu
 pip install -e ".[dev]"
 ```
 

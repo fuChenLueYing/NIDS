@@ -682,3 +682,43 @@ def test_default_yaml_matches_code_defaults_and_cli_runs_outside_repo(
     assert res_train.exit_code == 0, res_train.output
     assert (outside_dir / "demo_ckpt" / "deep_dfc.onnx").is_file()
     assert not (outside_dir / "demo_ckpt" / "deep_dfc.onnx.data").exists()
+    assert (outside_dir / "demo_ckpt" / "checkpoint_sha256.json").is_file()
+
+
+def test_checkpoint_sha256_manifest_written_verified_and_blocks_tampering(
+    tmp_path: Path,
+) -> None:
+    """验收：训练自动生成 checkpoint_sha256.json，加载前拦截篡改模型文件，strict 模式下缺失清单直接拒绝。"""
+    ckpt_dir, _ = _train_tiny_v2_ckpt(tmp_path / "ckpt_checksum", seed=77)
+    manifest_path = ckpt_dir / "checkpoint_sha256.json"
+    assert manifest_path.is_file()
+
+    # 1. 完整检查点开启 verify_checksum=True 正常加载且 /api/health 报告 verified
+    det = RealtimeNidsDetector(ckpt_dir, verify_checksum=True)
+    assert det.checkpoint_integrity["status"] == "verified"
+    assert det.checkpoint_integrity["verified_files"] >= 6
+
+    app = create_app(
+        model_dir=ckpt_dir,
+        alert_log_path=tmp_path / "alerts.jsonl",
+        verify_checkpoint_checksum=True,
+    )
+    client = TestClient(app)
+    health = client.get("/api/health").json()
+    assert health["checkpoint_integrity"]["status"] == "verified"
+
+    # 2. 篡改 lgbm_multiclass.txt 中 1 字节，必须在解析 LightGBM / TreeSHAP 前直接拦截
+    lgbm_file = ckpt_dir / "lgbm_multiclass.txt"
+    orig_bytes = lgbm_file.read_bytes()
+    lgbm_file.write_bytes(orig_bytes + b"\n# tampered\n")
+    with pytest.raises(ValueError, match="完整性校验失败"):
+        RealtimeNidsDetector(ckpt_dir, verify_checksum=False)
+    lgbm_file.write_bytes(orig_bytes)
+
+    # 3. 删除清单：strict 模式报错，默认模式允许加载旧检查点并标记 no_manifest
+    manifest_path.unlink()
+    with pytest.raises(FileNotFoundError, match="checkpoint_sha256.json"):
+        RealtimeNidsDetector(ckpt_dir, verify_checksum=True)
+    det_legacy = RealtimeNidsDetector(ckpt_dir, verify_checksum=False)
+    assert det_legacy.checkpoint_integrity["status"] == "no_manifest"
+

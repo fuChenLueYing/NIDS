@@ -227,7 +227,7 @@ int main() {
     try {
         test_afcm_convergence_and_partition();
         test_zeek_parser_and_v2_inductive_graph_aggregator();
-        std::cout << "All Modern NIDS v2.0 C++20 core tests PASSED.\n";
+        std::cout << "All NIDS v2.1 C++20 core tests PASSED.\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[FAIL] " << ex.what() << "\n";

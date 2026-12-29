@@ -52,6 +52,16 @@ def _load_or_cache(
     max_samples: int | None,
     seed: int,
 ):
+    if name not in ("unsw_nb15", "cicddos2019", "cicids2018", "cicids2017"):
+        raise typer.BadParameter(f"不支持的数据集选项: {name}")
+
+    if data_dir is not None:
+        p = Path(data_dir)
+        if p.suffix.lower() == ".npz":
+            if not p.is_file():
+                raise FileNotFoundError(f"指定的 NPZ 缓存文件不存在: {p}")
+            return load_processed_bundle_npz(p)
+
     if data_dir is None:
         cache = Path(f"data/processed/{name}_canonical.npz")
         if mode == "canonical" and cache.exists():
@@ -72,12 +82,10 @@ def _load_or_cache(
         return CicIds2018Adapter().load(
             data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
         )
-    if name == "cicids2017":
-        target = data_dir or "data/raw/cicids2017"
-        return CicIds2017Adapter().load(
-            data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
-        )
-    raise typer.BadParameter(f"不支持的数据集选项: {name}")
+    target = data_dir or "data/raw/cicids2017"
+    return CicIds2017Adapter().load(
+        data_dir=target, mode=mode, max_samples_per_split=max_samples, seed=seed
+    )
 
 
 @app.command()
@@ -188,6 +196,12 @@ def replay(
         help="ECS 告警输出文件",
     ),
     generate_demo: bool = typer.Option(False, help="若输入文件不存在则自动生成仿真 Zeek 日志"),
+    verify_checksum: bool = typer.Option(
+        False,
+        "--verify-checksum",
+        envvar="NIDS_VERIFY_CHECKPOINT_MANIFEST",
+        help="强制要求检查点目录存在并通过 checkpoint_sha256.json 完整性校验",
+    ),
 ) -> None:
     """回放 Zeek JSONL 流量日志并生成含 TreeSHAP 与 MITRE ATT&CK 的 ECS 威胁告警。"""
     if not is_complete_checkpoint(model_dir):
@@ -201,7 +215,7 @@ def replay(
         write_sample_zeek_jsonl(src, num_records=500)
         console.print(f"[cyan]已生成仿真 Zeek 日志: {src}[/cyan]")
 
-    detector = RealtimeNidsDetector(model_dir)
+    detector = RealtimeNidsDetector(model_dir, verify_checksum=verify_checksum)
     summary = replay_zeek_jsonl(detector, input_path=src, alert_log_path=alert_log)
     console.print_json(json.dumps(summary, ensure_ascii=False))
 
@@ -280,6 +294,12 @@ def serve(
         envvar="NIDS_ALLOW_INSECURE_NO_AUTH",
         help="显式允许非本地监听不设 API Key（仅限隔离实验环境，默认拒绝启动 fail-closed）",
     ),
+    verify_checksum: bool = typer.Option(
+        False,
+        "--verify-checksum",
+        envvar="NIDS_VERIFY_CHECKPOINT_MANIFEST",
+        help="强制要求检查点目录存在并通过 checkpoint_sha256.json 完整性校验",
+    ),
 ) -> None:
     """启动 FastAPI 入侵检测 API 与 Web 监控看板。"""
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
@@ -306,6 +326,7 @@ def serve(
         api_key=api_key,
         allowed_origins=origins,
         zeek_log_path=zeek_log,
+        verify_checkpoint_checksum=verify_checksum,
     )
     console.print(f"[bold green]NIDS Web 服务已启动: http://{host}:{port}[/bold green]")
     uvicorn.run(api_app, host=host, port=port, log_level="info")

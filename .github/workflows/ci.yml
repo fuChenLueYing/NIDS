@@ -39,7 +39,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "torch>=2.5,<2.11" --index-url https://download.pytorch.org/whl/cpu
+          pip install "torch>=2.5,<3.0" --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dev]"
       - name: Ruff Lint Check
         run: ruff check src tests
@@ -51,6 +51,29 @@ jobs:
         run: |
           nids train --dataset synthetic --max-samples 300 --save-dir /tmp/nids_smoke_ckpt
           nids replay --input-file /tmp/nids_smoke_zeek.jsonl --model-dir /tmp/nids_smoke_ckpt --alert-log /tmp/nids_smoke_alerts.jsonl --generate-demo
+
+  dependency-audit:
+    name: Python Dependency Security Audit (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Package & pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install "torch>=2.5,<3.0" --index-url https://download.pytorch.org/whl/cpu
+          pip install -e . pip-audit
+      - name: Run pip-audit (Advisory Check)
+        # 说明：
+        # 1) PyTorch CPU wheel 来自 pytorch.org 索引而非 PyPI，--skip-editable 与索引范围差异属预期；
+        # 2) LightGBM 历史存在尚无上游修复版本的恶意本地文本模型解析风险，NIDS 通过“检查点须来自可信来源”
+        #    及 checkpoint_sha256.json 哈希校验（--verify-checksum）作为部署安全边界；
+        # 3) ONNX (>=1.22.0) 与 pyarrow (>=22.0) 已升级至修复版本。
+        continue-on-error: true
+        run: pip-audit --desc --skip-editable
 
   docker-build:
     name: Verify Multi-Stage Docker Build

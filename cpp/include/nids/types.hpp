@@ -8,7 +8,7 @@
 
 namespace nids {
 
-/// NIDS v2.0 统一 76 维零碰撞规范特征维度（支持原生 NaN 缺失值语义）
+/// NIDS v2.x 统一 76 维零碰撞规范特征维度（支持原生 NaN 缺失值语义）
 inline constexpr std::size_t kCanonicalFeatureDim = 76;
 
 /// 缺失特征统一哨兵值（IEEE 754 NaN，供 GBDT 原生分支路由与 DL 显式缺失掩码使用）

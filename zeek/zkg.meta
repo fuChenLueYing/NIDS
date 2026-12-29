@@ -1,5 +1,5 @@
 [package]
-description = Zeek 6/7/8 flow telemetry script (TCP RTT, simplified JA4/JA4S, QUIC/DoH, window stats) for NIDS v2.0
+description = Zeek 6/7/8 flow telemetry script (TCP RTT, simplified JA4/JA4S, QUIC/DoH, window stats) for NIDS v2.x (v2.1.1)
 tags = nids, machine-learning, intrusion-detection, feature-extraction, json, ja4, quic, deep-dfc
 script_dir = scripts
 version = 2.1.1

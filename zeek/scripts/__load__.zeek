@@ -1,4 +1,4 @@
-##! Modern NIDS 2.0 Zeek 套件入口脚本
+##! NIDS v2.1 (v2.x 引擎系列) Zeek 套件入口脚本
 ##! 用法: zeek -r capture.pcap ./zeek/scripts
 ##! 或在 local.zeek 中 @load nids-features
 

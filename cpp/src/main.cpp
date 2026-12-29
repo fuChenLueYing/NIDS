@@ -16,7 +16,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "NIDS v2.0 C++20 Core Engine (nids-core)\n"
+        << "NIDS v2.1 C++20 Core Engine (nids-core)\n"
         << "用法:\n"
         << "  nids-core afcm-fit --input <data.csv> --output <afcm.json> "
            "[--clusters 8] [--fuzziness 1.8] [--max-iter 150] [--epsilon 1e-5] "

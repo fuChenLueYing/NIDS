@@ -105,13 +105,14 @@ nids serve \
   - 内置 Web 看板检测到 `auth_required=true` 后自动弹出密钥输入框，仅保存在当前标签页 `sessionStorage`。
 - `NIDS_ALLOWED_ORIGINS`：逗号分隔的 WebSocket `Origin` 白名单（默认仅放行同源及 `localhost` / `127.0.0.1` / `::1`，非法来源返回 WS 关闭码 `1008`）
 - `NIDS_ALLOW_INSECURE_NO_AUTH`：默认 `false`（非本地地址无密钥时拒绝启动）；仅隔离实验环境可设为 `true`
+- `NIDS_VERIFY_CHECKPOINT_MANIFEST`：设为 `true`（或 CLI 传入 `--verify-checksum`）时，强制要求检查点目录包含并通过 `checkpoint_sha256.json` SHA-256 完整性校验；**安全边界提示**：LightGBM 文本模型解析与 TreeSHAP 假定检查点来自可信构建来源，生产部署请务必将模型目录设为只读并启用校验清单。
 
 ### 接口列表
 
 | 路径 | 方法 | 说明 |
 |---|---|---|
 | `/` | `GET` | Web 监控看板（支持 `sessionStorage` 鉴权、HTML 转义与 CSP 安全头） |
-| `/api/health` | `GET` | 返回服务状态、引擎版本、当前推理后端、`has_pytorch_weights`、`explainer` 降级观测与 `zeek_watcher` 监听状态（含 `record_errors`） |
+| `/api/health` | `GET` | 返回服务状态、引擎版本、当前推理后端、`has_pytorch_weights`、`checkpoint_integrity`、`explainer` 降级观测与 `zeek_watcher` 监听状态（含 `record_errors`） |
 | `/api/metrics` | `GET` | 返回累计流量、告警计数、早退率与类别分布 |
 | `/api/alerts` | `GET` | 返回最近告警列表（默认 100 条，上限 500 条） |
 | `/api/detect/zeek` | `POST` | 批量提交 Zeek JSON 记录并返回检测结果与告警解释 |

@@ -17,6 +17,7 @@ from nids.datasets.base import BaseDatasetAdapter, DatasetBundle
 from nids.datasets.cicddos2019 import (
     _find_label_column,
     _load_cic_files,
+    load_processed_bundle_npz,
     map_cicflowmeter_to_canonical,
 )
 from nids.features.schema import CANONICAL_CLASSES, CANONICAL_FEATURES, CLASS_TO_ID
@@ -54,6 +55,14 @@ class CicIds2017Adapter(BaseDatasetAdapter):
         seed: int = 42,
     ) -> DatasetBundle:
         root = Path(data_dir)
+        if root.suffix.lower() == ".npz":
+            if not root.is_file():
+                raise FileNotFoundError(f"指定的 CIC-IDS2017 NPZ 缓存文件不存在: {root}")
+            return load_processed_bundle_npz(root)
+        default_cache = Path("data/processed/cicids2017_canonical.npz")
+        if mode == "canonical" and not root.exists() and default_cache.exists():
+            return load_processed_bundle_npz(default_cache)
+
         max_total = int(max_samples_per_split * 1.35) if max_samples_per_split is not None else None
         df = _load_cic_files(root, max_rows_total=max_total, seed=seed)
 

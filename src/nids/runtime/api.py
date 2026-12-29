@@ -173,6 +173,7 @@ def create_app(
     api_key: str | None = None,
     allowed_origins: list[str] | None = None,
     zeek_log_path: str | Path | None = None,
+    verify_checkpoint_checksum: bool | None = None,
 ) -> FastAPI:
     """构建 NIDS v2.1 FastAPI 应用实例（支持可选 API Key 认证、Origin 校验与 Zeek 日志后台监听）。
 
@@ -194,12 +195,21 @@ def create_app(
     )
     watch_log_path = Path(raw_zeek_log) if raw_zeek_log else None
 
+    require_checksum = (
+        verify_checkpoint_checksum
+        if verify_checkpoint_checksum is not None
+        else os.environ.get("NIDS_VERIFY_CHECKPOINT_MANIFEST", "").strip().lower()
+        in ("1", "true", "yes")
+    )
+
     store = TelemetryStore(max_alerts=500, alert_log_path=alert_log_path)
     detector_box: dict[str, RealtimeNidsDetector | None] = {"instance": None}
 
     ckpt = Path(model_dir)
     if is_complete_checkpoint(ckpt):
-        detector_box["instance"] = RealtimeNidsDetector(ckpt)
+        detector_box["instance"] = RealtimeNidsDetector(
+            ckpt, verify_checksum=require_checksum
+        )
 
     watcher_state: dict[str, Any] = {
         "status": "disabled",
@@ -323,6 +333,7 @@ def create_app(
                 else None
             ),
             "explainer": det.explainer.health_status() if (det and det.explainer) else None,
+            "checkpoint_integrity": det.checkpoint_integrity if det else None,
             "zeek_watcher": dict(watcher_state),
             "classes": det.class_names if det else [],
         }

@@ -90,8 +90,9 @@ flowchart TD
 3. **双路 ADWIN 风格均值漂移监测与自动恢复（[drift.py](../src/nids/runtime/drift.py)）**：
    - 基于有界环形窗逐点（`step=1`）扫描与左右子窗合并方差的 Bernstein/Hoeffding 界实现 ADWIN 风格均值突变检测（注：并非标准无界指数直方图压缩版 ADWIN），分别监测 **Conformal 拒识率** 与 **Deep-DFC 原型偏离度**，并配合拉普拉斯平滑 `PSI`。
    - 漂移状态由当前窗口状态决定，不再被历史累计漂移次数永久锁死；当流量回归稳定后状态自动恢复为 `stable`。
-4. **鉴权、看板兼容与 fail-closed（[api.py](../src/nids/runtime/api.py)、[index.html](../src/nids/web/index.html)、[cli.py](../src/nids/cli.py)）**：
+4. **鉴权、检查点完整性校验、看板兼容与 fail-closed（[api.py](../src/nids/runtime/api.py)、[detector.py](../src/nids/runtime/detector.py)、[index.html](../src/nids/web/index.html)、[cli.py](../src/nids/cli.py)）**：
    - 非回环地址（如 `0.0.0.0`）未设置 `--api-key` / `NIDS_API_KEY` 时默认拒绝启动（fail-closed）；
+   - **可信检查点安全边界**：LightGBM 文本模型解析与 TreeSHAP 依赖可信本地检查点，生产部署必须将模型检查点视为受保护资产（仅加载可信训练产物并限制目录写权限）。训练完成后系统自动写入 `checkpoint_sha256.json`，推理引擎在加载任何权重前优先执行 SHA-256 校验（传入 `--verify-checksum` / `NIDS_VERIFY_CHECKPOINT_MANIFEST=true` 时若清单缺失则直接拒绝加载）；
    - Web 看板将用户输入的密钥保存在 `sessionStorage`，全部 REST 请求携带 `X-API-Key`，WebSocket 在握手后通过首帧 `{"type": "auth", "api_key": "..."}` 认证（密钥不放入 URL）；页面全部动态文本经 `escapeHtml()` 转义并下发 CSP 响应头。
 
 ---

@@ -45,6 +45,7 @@ from nids.models.gbdt_branch import (
 )
 from nids.models.losses import WeightedFocalLoss, compute_class_weights
 from nids.runtime.conformal import SplitConformalGuardrail
+from nids.runtime.detector import write_checkpoint_checksums
 from nids.runtime.drift import OnlineDriftMonitor
 from nids.training.evaluator import EvaluationReport, evaluate_predictions
 from nids.training.trainer import resolve_device, set_global_seed
@@ -673,10 +674,11 @@ class DeepDfcCascadeTrainer:
             drift_monitor.save(ckpt_dir / "drift_baseline.json")
             eval_report.save_json(ckpt_dir / "eval_report.json")
             eval_report_fast.save_json(ckpt_dir / "eval_report_early_exit.json")
+            write_checkpoint_checksums(ckpt_dir)
 
         if verbose:
             console.print(
-                f"[bold green]v2.0 训练完成 ({train_seconds:.1f}s)[/bold green] | "
+                f"[bold green]v2.1 训练完成 ({train_seconds:.1f}s)[/bold green] | "
                 f"Acc={eval_report.accuracy:.4f} | Macro-F1={eval_report.macro_f1:.4f} | "
                 f"Weighted-F1={eval_report.weighted_f1:.4f} | "
                 f"DR={eval_report.binary_detection_rate:.4f} | "

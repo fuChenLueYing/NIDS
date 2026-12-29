@@ -29,7 +29,7 @@ COPY src ./src
 COPY zeek ./zeek
 
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir "torch>=2.5,<2.11" --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir "torch>=2.5,<3.0" --index-url https://download.pytorch.org/whl/cpu \
     && pip install --no-cache-dir .
 
 EXPOSE 8088

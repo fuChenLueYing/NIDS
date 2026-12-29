@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +23,7 @@ import numpy as np
 import torch
 from sklearn.metrics import roc_auc_score
 
+from nids import __version__ as NIDS_VERSION
 from nids.config import NidsConfig
 from nids.datasets import (
     CicDdos2019Adapter,
@@ -426,6 +428,131 @@ def run_leave_one_attack_out_zeroday_eval(
     }
 
 
+CACHE_PROVENANCE_SCHEMA_VERSION = "2.1"
+
+
+def _sha256_file_16(path: Path) -> str:
+    """以流式 4 MiB 分块计算文件 SHA-256 前 16 位，避免大体积归档占满内存。"""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _collect_file_manifest(paths: list[Path]) -> list[dict[str, Any]]:
+    """为参与数据构建的原始文件生成固定清单（文件名、字节大小与 SHA-256 前 16 位）。"""
+    manifest: list[dict[str, Any]] = []
+    for p in paths:
+        if p.is_file():
+            manifest.append(
+                {
+                    "name": p.name,
+                    "size_bytes": int(p.stat().st_size),
+                    "sha256_16": _sha256_file_16(p),
+                }
+            )
+    return manifest
+
+
+def _validate_and_restore_cache_provenance(
+    dataset_key: str,
+    bundle: DatasetBundle,
+    cache_path: Path,
+    expected_mode: str,
+    required_keys: tuple[str, ...],
+    require_zips: bool = True,
+) -> dict[str, Any]:
+    """严格校验 NPZ 缓存自带的 provenance 清单，禁止从当前原始目录推断或静默补齐。"""
+    prov = bundle.provenance
+    if not isinstance(prov, dict) or not prov:
+        raise ValueError(
+            f"缓存校验失败 ({dataset_key}): {cache_path} 缺少 provenance 溯源元数据（可能为旧版缓存）。"
+            "系统禁止从当前目录推断归档来源，请删除旧缓存后重新构建。"
+        )
+
+    schema_ver = prov.get("schema_version")
+    if schema_ver != CACHE_PROVENANCE_SCHEMA_VERSION:
+        raise ValueError(
+            f"缓存校验失败 ({dataset_key}): {cache_path} 的 provenance schema_version={schema_ver!r} "
+            f"与当前要求 {CACHE_PROVENANCE_SCHEMA_VERSION!r} 不一致，请删除旧缓存后重新构建。"
+        )
+
+    missing = [k for k in required_keys if k not in prov]
+    if missing:
+        raise ValueError(
+            f"缓存校验失败 ({dataset_key}): {cache_path} 缺少必要溯源字段 {missing}，"
+            "请删除不完整缓存后重新构建。"
+        )
+
+    cached_mode = str(prov.get("mode", ""))
+    if cached_mode != expected_mode:
+        raise ValueError(
+            f"缓存模式不匹配 ({dataset_key}): 缓存记录 mode={cached_mode!r}，"
+            f"但当前请求 mode={expected_mode!r}。"
+        )
+
+    train_rows = int(prov["train_rows"])
+    test_rows = int(prov["test_rows"])
+    if train_rows != int(len(bundle.y_train)) or test_rows != int(len(bundle.y_test)):
+        raise ValueError(
+            f"缓存行数校验失败 ({dataset_key}): provenance 记录 ({train_rows}, {test_rows}) "
+            f"与 NPZ 实际数组 ({len(bundle.y_train)}, {len(bundle.y_test)}) 不一致。"
+        )
+
+    source_archives = prov.get("source_archives")
+    if not isinstance(source_archives, list) or not source_archives:
+        raise ValueError(
+            f"缓存校验失败 ({dataset_key}): {cache_path} 的 source_archives 原始文件清单为空。"
+        )
+    for item in source_archives:
+        if (
+            not isinstance(item, dict)
+            or not item.get("name")
+            or "size_bytes" not in item
+            or not item.get("sha256_16")
+        ):
+            raise ValueError(
+                f"缓存校验失败 ({dataset_key}): source_archives 条目缺少 name/size_bytes/sha256_16。"
+            )
+
+    if require_zips:
+        zips_scanned = prov.get("zips_scanned")
+        if not isinstance(zips_scanned, list) or not zips_scanned:
+            raise ValueError(
+                f"缓存校验失败 ({dataset_key}): {cache_path} 缺少有效的 zips_scanned 列表。"
+                "系统禁止从当前目录推断归档来源，请删除旧缓存后重新构建。"
+            )
+        archive_names = [str(item["name"]) for item in source_archives]
+        if [str(z) for z in zips_scanned] != archive_names:
+            raise ValueError(
+                f"缓存校验失败 ({dataset_key}): zips_scanned={zips_scanned} 与 "
+                f"source_archives 文件名 {archive_names} 不一致。"
+            )
+
+    restored = dict(prov)
+    restored["loaded_from_cache"] = True
+    restored["provenance_source"] = "verified_npz_cache"
+    return restored
+
+
+def _detect_git_short_sha() -> str | None:
+    """尽力读取当前 Git 短提交哈希（在仓库外运行或未安装 git 时安全返回 None）。"""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        return out or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def build_causal_dataset_bundles(
     data_root: Path,
     cache_dir: Path | None = None,
@@ -433,7 +560,14 @@ def build_causal_dataset_bundles(
     sampling_mode: Literal["sample", "full"] = "sample",
     ddos_max_chunks: int | None = 12,
 ) -> tuple[dict[str, DatasetBundle], dict[str, Any]]:
-    """从原始三大数据集目录流式构建 76 维 DatasetBundle（显式记录配额抽样或全量模式配置）。"""
+    """从原始三大数据集目录流式构建 76 维 DatasetBundle（显式记录配额抽样或全量模式配置）。
+
+    缓存溯源约束：
+      - 新建 NPZ 缓存时固定写入 schema_version、mode、seed、cap/chunk 上限以及原始文件的
+        name/size_bytes/sha256_16 清单；
+      - 缓存命中时强制校验并恢复缓存内记录的全部参数与文件清单，严禁扫描当前目录反推归档来源；
+      - 缺少或损坏 provenance 的旧缓存将显式报错失效，拒绝静默补齐。
+    """
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -445,31 +579,46 @@ def build_causal_dataset_bundles(
 
     sampling_meta: dict[str, Any] = {
         "mode": sampling_mode,
-        "unsw_nb15": "official_full_split (175,341 / 82,332)",
-        "cicddos2019": {
-            "per_raw_label_cap_train": ddos_cap_tr,
-            "per_raw_label_cap_test": ddos_cap_te,
-            "max_chunks_per_member": ddos_chunks,
-            "zips_scanned": [],
-        },
-        "cicids2018": {
-            "per_raw_label_cap": ids18_cap,
-            "zips_scanned": [],
-        },
+        "provenance_schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
+        "unsw_nb15": {},
+        "cicddos2019": {},
+        "cicids2018": {},
     }
 
     # 1. UNSW-NB15 官方分割 (175,341 / 82,332)
     p_unsw = cache_dir / "unsw_nb15_causal.npz" if cache_dir else None
     if p_unsw is not None and p_unsw.exists():
         b_unsw = load_processed_bundle_npz(p_unsw)
+        sampling_meta["unsw_nb15"] = _validate_and_restore_cache_provenance(
+            "unsw_nb15",
+            b_unsw,
+            p_unsw,
+            expected_mode="official_full_split",
+            required_keys=("schema_version", "mode", "seed", "source_archives", "train_rows", "test_rows"),
+            require_zips=False,
+        )
     else:
         unsw_dir = data_root / "UNSW_NB15" if (data_root / "UNSW_NB15").exists() else data_root / "unsw_nb15"
         b_unsw = UnswNb15Adapter().load(unsw_dir, mode="canonical", seed=seed)
+        unsw_files = [
+            p
+            for p in (
+                unsw_dir / "UNSW_NB15_training-set.csv",
+                unsw_dir / "UNSW_NB15_testing-set.csv",
+            )
+            if p.is_file()
+        ]
         b_unsw.provenance = {
-            "source": "official_full_split",
+            "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
+            "mode": "official_full_split",
+            "seed": int(seed),
+            "source_archives": _collect_file_manifest(unsw_files),
             "train_rows": int(len(b_unsw.y_train)),
             "test_rows": int(len(b_unsw.y_test)),
+            "loaded_from_cache": False,
+            "provenance_source": "live_scan",
         }
+        sampling_meta["unsw_nb15"] = dict(b_unsw.provenance)
         if p_unsw is not None:
             save_processed_bundle_npz(b_unsw, p_unsw)
 
@@ -478,22 +627,31 @@ def build_causal_dataset_bundles(
     ddos_dir = data_root / "CIC-DDoS2019" if (data_root / "CIC-DDoS2019").exists() else data_root / "cicddos2019"
     if p_ddos is not None and p_ddos.exists():
         b_ddos = load_processed_bundle_npz(p_ddos)
-        cached_ddos_zips = list(b_ddos.provenance.get("zips_scanned", []))
-        if not cached_ddos_zips and ddos_dir.is_dir():
-            cached_ddos_zips = [z.name for z in sorted(ddos_dir.glob("*.zip"))]
-        sampling_meta["cicddos2019"]["zips_scanned"] = cached_ddos_zips
-        if b_ddos.provenance:
-            sampling_meta["cicddos2019"]["train_rows"] = int(
-                b_ddos.provenance.get("train_rows", len(b_ddos.y_train))
-            )
-            sampling_meta["cicddos2019"]["test_rows"] = int(
-                b_ddos.provenance.get("test_rows", len(b_ddos.y_test))
-            )
+        sampling_meta["cicddos2019"] = _validate_and_restore_cache_provenance(
+            "cicddos2019",
+            b_ddos,
+            p_ddos,
+            expected_mode=sampling_mode,
+            required_keys=(
+                "schema_version",
+                "mode",
+                "seed",
+                "zips_scanned",
+                "source_archives",
+                "per_raw_label_cap_train",
+                "per_raw_label_cap_test",
+                "max_chunks_per_member",
+                "train_rows",
+                "test_rows",
+            ),
+            require_zips=True,
+        )
     else:
         if (ddos_dir / "CSV-01-12.zip").exists() and (ddos_dir / "CSV-03-11.zip").exists():
-            ddos_zips = ["CSV-01-12.zip", "CSV-03-11.zip"]
+            ddos_zip_paths = [ddos_dir / "CSV-01-12.zip", ddos_dir / "CSV-03-11.zip"]
+            ddos_zips = [z.name for z in ddos_zip_paths]
             x_tr, y_tr, cnt_tr = stream_sample_cic_zip_to_canonical(
-                ddos_dir / "CSV-01-12.zip",
+                ddos_zip_paths[0],
                 label_mapper=map_cicddos_label,
                 per_raw_label_cap=ddos_cap_tr,
                 per_member_benign_cap=ddos_cap_tr,
@@ -501,7 +659,7 @@ def build_causal_dataset_bundles(
                 seed=seed,
             )
             x_te, y_te, cnt_te = stream_sample_cic_zip_to_canonical(
-                ddos_dir / "CSV-03-11.zip",
+                ddos_zip_paths[1],
                 label_mapper=map_cicddos_label,
                 per_raw_label_cap=ddos_cap_te,
                 per_member_benign_cap=ddos_cap_te,
@@ -520,31 +678,43 @@ def build_causal_dataset_bundles(
                 dataset_name="cicddos2019_canonical",
                 raw_label_counts=merged,
                 provenance={
+                    "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
                     "mode": sampling_mode,
+                    "seed": int(seed),
                     "zips_scanned": ddos_zips,
+                    "source_archives": _collect_file_manifest(ddos_zip_paths),
                     "per_raw_label_cap_train": ddos_cap_tr,
                     "per_raw_label_cap_test": ddos_cap_te,
                     "max_chunks_per_member": ddos_chunks,
                     "train_rows": int(len(y_tr)),
                     "test_rows": int(len(y_te)),
+                    "loaded_from_cache": False,
+                    "provenance_source": "live_scan",
                 },
             )
-            sampling_meta["cicddos2019"]["zips_scanned"] = ddos_zips
         else:
             b_ddos = CicDdos2019Adapter().load(ddos_dir, mode="canonical", seed=seed)
-            ddos_zips = [z.name for z in sorted(ddos_dir.glob("*.zip"))] if ddos_dir.is_dir() else []
+            ddos_zip_paths = sorted(ddos_dir.glob("*.zip")) if ddos_dir.is_dir() else []
+            ddos_files = ddos_zip_paths or (
+                sorted(list(ddos_dir.rglob("*.parquet")) + list(ddos_dir.rglob("*.csv")))
+                if ddos_dir.is_dir()
+                else ([ddos_dir] if ddos_dir.is_file() else [])
+            )
             b_ddos.provenance = {
+                "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
                 "mode": sampling_mode,
-                "zips_scanned": ddos_zips,
+                "seed": int(seed),
+                "zips_scanned": [z.name for z in ddos_zip_paths],
+                "source_archives": _collect_file_manifest(ddos_files),
                 "per_raw_label_cap_train": ddos_cap_tr,
                 "per_raw_label_cap_test": ddos_cap_te,
                 "max_chunks_per_member": ddos_chunks,
                 "train_rows": int(len(b_ddos.y_train)),
                 "test_rows": int(len(b_ddos.y_test)),
+                "loaded_from_cache": False,
+                "provenance_source": "live_scan",
             }
-            sampling_meta["cicddos2019"]["zips_scanned"] = ddos_zips
-        sampling_meta["cicddos2019"]["train_rows"] = int(len(b_ddos.y_train))
-        sampling_meta["cicddos2019"]["test_rows"] = int(len(b_ddos.y_test))
+        sampling_meta["cicddos2019"] = dict(b_ddos.provenance)
         if p_ddos is not None:
             save_processed_bundle_npz(b_ddos, p_ddos)
 
@@ -553,22 +723,30 @@ def build_causal_dataset_bundles(
     ids18_dir = data_root / "CIC-IDS-2018" if (data_root / "CIC-IDS-2018").exists() else data_root / "cicids2018"
     if p_18 is not None and p_18.exists():
         b_18 = load_processed_bundle_npz(p_18)
-        cached_18_zips = list(b_18.provenance.get("zips_scanned", []))
-        if not cached_18_zips and ids18_dir.is_dir():
-            cached_18_zips = [z.name for z in sorted(ids18_dir.glob("*.zip"))]
-        sampling_meta["cicids2018"]["zips_scanned"] = cached_18_zips
-        sampling_meta["cicids2018"]["train_rows"] = int(
-            b_18.provenance.get("train_rows", len(b_18.y_train))
+        sampling_meta["cicids2018"] = _validate_and_restore_cache_provenance(
+            "cicids2018",
+            b_18,
+            p_18,
+            expected_mode=sampling_mode,
+            required_keys=(
+                "schema_version",
+                "mode",
+                "seed",
+                "zips_scanned",
+                "source_archives",
+                "per_raw_label_cap",
+                "train_rows",
+                "test_rows",
+            ),
+            require_zips=True,
         )
-        sampling_meta["cicids2018"]["test_rows"] = int(
-            b_18.provenance.get("test_rows", len(b_18.y_test))
-        )
-        if "per_raw_label_cap" in b_18.provenance:
-            sampling_meta["cicids2018"]["per_raw_label_cap"] = b_18.provenance["per_raw_label_cap"]
     else:
         zips = sorted(ids18_dir.glob("*.zip"))
+        if not zips:
+            raise FileNotFoundError(
+                f"在 {ids18_dir} 下未找到任何 CSE-CIC-IDS2018 ZIP 归档文件。"
+            )
         scanned_names = [z.name for z in zips]
-        sampling_meta["cicids2018"]["zips_scanned"] = scanned_names
         x_parts: list[np.ndarray] = []
         y_parts: list[np.ndarray] = []
         ts_parts: list[np.ndarray] = []
@@ -609,16 +787,20 @@ def build_causal_dataset_bundles(
             dataset_name="cicids2018_canonical",
             raw_label_counts=cnt_18,
             provenance={
+                "schema_version": CACHE_PROVENANCE_SCHEMA_VERSION,
                 "mode": sampling_mode,
+                "seed": int(seed),
                 "zips_scanned": scanned_names,
+                "source_archives": _collect_file_manifest(zips),
                 "per_raw_label_cap": ids18_cap,
                 "raw_sampled_rows_before_embargo": int(len(y_all)),
                 "train_rows": int(len(y_tr18)),
                 "test_rows": int(len(y_te18)),
+                "loaded_from_cache": False,
+                "provenance_source": "live_scan",
             },
         )
-        sampling_meta["cicids2018"]["train_rows"] = int(len(y_tr18))
-        sampling_meta["cicids2018"]["test_rows"] = int(len(y_te18))
+        sampling_meta["cicids2018"] = dict(b_18.provenance)
         if p_18 is not None:
             save_processed_bundle_npz(b_18, p_18)
 
@@ -896,12 +1078,42 @@ def run_full_benchmark_suite(
         seed=cfg.project.seed,
         sampling_mode=sampling_mode,
     )
-    if not sampling_meta.get("cicids2018", {}).get("zips_scanned"):
-        raise ValueError(
-            "基准审计校验失败：sampling_config.cicids2018.zips_scanned 为空。"
-            "若使用旧版 NPZ 缓存，请重新生成带 provenance 元数据的缓存或确保 --data-dir 指向原始 CIC-IDS-2018 目录。"
-        )
+    for ds_key in ("cicddos2019", "cicids2018"):
+        ds_meta = sampling_meta.get(ds_key, {})
+        if not isinstance(ds_meta, dict) or not ds_meta.get("zips_scanned") or not ds_meta.get("source_archives"):
+            raise ValueError(
+                f"基准审计校验失败：sampling_config.{ds_key} 缺少 zips_scanned 或 source_archives 原始文件清单。"
+                "请确保 --data-dir 指向完整原始归档目录，或重新生成包含完整 provenance 的 NPZ 缓存。"
+            )
     reuse_set = reuse_existing_v2_names or set()
+
+    prov_sources = {
+        str(sampling_meta[k].get("provenance_source", "live_scan"))
+        for k in ("unsw_nb15", "cicddos2019", "cicids2018")
+        if isinstance(sampling_meta.get(k), dict)
+    }
+    if len(prov_sources) == 1:
+        overall_prov_source = next(iter(prov_sources))
+    else:
+        overall_prov_source = "mixed_live_and_verified_cache"
+
+    detected_ckpt_versions: set[str] = set()
+    if eval_only or reuse_set:
+        for exp_name, cdir, _, _ in plan:
+            if eval_only or exp_name in reuse_set:
+                mp = cdir / "model_meta.json"
+                if mp.is_file():
+                    try:
+                        m = json.loads(mp.read_text(encoding="utf-8"))
+                        if m.get("version"):
+                            detected_ckpt_versions.add(str(m["version"]))
+                    except (OSError, json.JSONDecodeError):
+                        pass
+    checkpoint_ver_str = (
+        next(iter(detected_ckpt_versions))
+        if len(detected_ckpt_versions) == 1
+        else (",".join(sorted(detected_ckpt_versions)) if detected_ckpt_versions else NIDS_VERSION)
+    )
 
     eval_mode_str = (
         "eval_only_reuse_checkpoints"
@@ -909,8 +1121,16 @@ def run_full_benchmark_suite(
         else ("v2_retrain_with_historical_v1_ref" if not run_v1_baseline else "full_train_and_eval")
     )
     results: dict[str, Any] = {
-        "version": "2.1.1",
+        "version": NIDS_VERSION,
+        "release_version": NIDS_VERSION,
+        "checkpoint_version": checkpoint_ver_str,
+        "benchmark_run_version": NIDS_VERSION,
         "evaluation_mode": eval_mode_str,
+        "provenance_audit": {
+            "provenance_source": overall_prov_source,
+            "backfilled": False,
+            "git_commit": _detect_git_short_sha(),
+        },
         "architecture": (
             "Deep-DFC Hybrid Cascade v2.1 (Bayes-Restored GBDT + Per-Branch Calibrated Fusion + 4-Way Conformal)"
         ),

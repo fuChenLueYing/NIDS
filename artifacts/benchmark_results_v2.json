@@ -1,6 +1,16 @@
 {
   "version": "2.1.1",
+  "release_version": "2.1.1",
+  "checkpoint_version": "2.1.0",
+  "benchmark_run_version": "2.1.0",
   "evaluation_mode": "v2_retrain_with_historical_v1_ref",
+  "provenance_audit": {
+    "provenance_source": "manual_backfill_from_v2.1.0_run_logs",
+    "backfilled": true,
+    "original_training_commit": "361262d",
+    "backfill_commit": "5a1602c",
+    "note": "模型权重与基准指标由 v2.1.0 (361262d) 训练评估产出；v2.1.1 (5a1602c) 未重训权重，仅回填了原始扫描归档清单 zips_scanned 与样本行数。后续执行 nids benchmark 将自动写入 provenance_source='live_scan' 或 'verified_npz_cache' 且 backfilled=false。"
+  },
   "architecture": "Deep-DFC Hybrid Cascade v2.1 (Bayes-Restored GBDT + Per-Branch Calibrated Fusion + 4-Way Conformal)",
   "sampling_config": {
     "mode": "sample",
